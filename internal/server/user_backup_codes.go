@@ -28,8 +28,7 @@ const (
 	backupCodeAlpha   = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" // visually unambiguous (no 0/O/1/I/L)
 	backupCodeMinLen  = 8                                  // distinguishes backup from a 6-digit TOTP
 	backupCodeMaxLen  = 20                                 // generous, paste-friendly
-	backupCodeBcrypt  = bcrypt.DefaultCost
-	backupCodeSession = "user_backup_codes_show" // key in session-less query for one-time display
+	backupCodeSession = "user_backup_codes_show"           // key in session-less query for one-time display
 )
 
 // generateBackupCodes returns N fresh codes. Each is uniformly drawn from
@@ -57,7 +56,7 @@ func generateBackupCodes(n int) ([]string, error) {
 func hashBackupCodes(codes []string) ([]string, error) {
 	out := make([]string, len(codes))
 	for i, c := range codes {
-		h, err := bcrypt.GenerateFromPassword([]byte(c), backupCodeBcrypt)
+		h, err := bcrypt.GenerateFromPassword([]byte(c), bcryptCost)
 		if err != nil {
 			return nil, err
 		}

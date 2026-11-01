@@ -23,7 +23,12 @@ func randomPassword(n int) string {
 	return string(out)
 }
 
+// bcryptCost is the work factor for every bcrypt hash this package creates
+// (user passwords, temporary passwords, reset codes, backup codes). It is a
+// variable only so tests can lower it; see TestMain.
+var bcryptCost = bcrypt.DefaultCost
+
 func bcryptHash(p string) (string, error) {
-	h, err := bcrypt.GenerateFromPassword([]byte(p), bcrypt.DefaultCost)
+	h, err := bcrypt.GenerateFromPassword([]byte(p), bcryptCost)
 	return string(h), err
 }

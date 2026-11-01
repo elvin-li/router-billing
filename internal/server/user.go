@@ -263,7 +263,7 @@ func (a *App) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/user/register?err=phone_exists", http.StatusSeeOther)
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
 	if err != nil {
 		http.Redirect(w, r, "/user/register?err=internal", http.StatusSeeOther)
 		return
@@ -776,7 +776,7 @@ func (a *App) handleUserPassword(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/user/me?err=bad_password", http.StatusSeeOther)
 		return
 	}
-	hash, _ := bcrypt.GenerateFromPassword([]byte(newP), bcrypt.DefaultCost)
+	hash, _ := bcrypt.GenerateFromPassword([]byte(newP), bcryptCost)
 	if err := a.DB.UpdateUserPassword(r.Context(), uid, string(hash)); err != nil {
 		http.Redirect(w, r, "/user/me?err=internal", http.StatusSeeOther)
 		return
