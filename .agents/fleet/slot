@@ -1,0 +1,5 @@
+#!/bin/bash
+# slot: run a heavy command (go test/vet/build, golangci-lint) inside one of
+# FLEET_SLOTS machine-wide CPU slots. Usage: slot <cmd> [args...]
+. "/Users/elvin/Developer/路由器计费/.agents/fleet/env.sh"
+exec "$FLEET_DIR/lockrun" --slots /tmp/fleet-cpu-slots "$FLEET_SLOTS" "$@"

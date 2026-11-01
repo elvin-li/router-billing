@@ -1,0 +1,44 @@
+#!/bin/bash
+# gate-wait <lane>: start the merge gate for <lane> in the background (unless one
+# is already queued or running) and wait up to 25 minutes for it to finish.
+# Prints the final status line and the tail of the gate output.
+# If it prints "STILL WAITING", run the same command again; it will not start a second gate.
+set -uo pipefail
+FLEET_DIR="/Users/elvin/Developer/路由器计费/.agents/fleet"
+lane="${1:-}"
+case "$lane" in ""|*[!a-z0-9-]*) echo "usage: gate-wait <lane>"; exit 2;; esac
+STATUS="$FLEET_DIR/gate-status/$lane"
+OUT="/tmp/fleet-gate-$lane.out"
+mkdir -p "$FLEET_DIR/gate-status"
+
+if pgrep -f "fleet/gate.sh $lane\$" >/dev/null; then
+  echo "gate-wait: a gate for $lane is already in progress: $(cat "$STATUS" 2>/dev/null)"
+else
+  echo "STARTING $(date '+%m-%d %H:%M:%S')" > "$STATUS"
+  nohup "$FLEET_DIR/gate.sh" "$lane" > "$OUT" 2>&1 < /dev/null &
+  echo "gate-wait: started gate for $lane (output: $OUT)"
+fi
+
+deadline=$(( $(date +%s) + 1500 ))
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  st=$(cat "$STATUS" 2>/dev/null)
+  case "$st" in
+    DONE*)
+      echo "$st"
+      echo "---- gate output (tail) ----"
+      grep -v -E '^ld: warning|^20[0-9][0-9]/[0-9][0-9]/' "$OUT" | tail -40
+      case "$st" in "DONE OK"*) exit 0;; *) exit 1;; esac
+      ;;
+  esac
+  if ! pgrep -f "fleet/gate.sh $lane\$" >/dev/null; then
+    sleep 2
+    st=$(cat "$STATUS" 2>/dev/null)
+    case "$st" in DONE*) continue;; esac
+    echo "gate-wait: gate process for $lane died without a result. Status: $st"
+    tail -40 "$OUT"
+    exit 1
+  fi
+  sleep 15
+done
+echo "STILL WAITING: $(cat "$STATUS" 2>/dev/null). Run gate-wait $lane again to keep waiting."
+exit 75

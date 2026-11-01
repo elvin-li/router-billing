@@ -1,0 +1,54 @@
+#!/usr/bin/perl
+# lockrun: run a command while holding a lock.
+#   lockrun <lockfile> cmd...          exclusive lock on one file (blocking)
+#   lockrun --slots <dir> <n> cmd...   one of n slot files in <dir> (polls)
+# Locks are flock()s held by this process, so they are released automatically
+# if it dies. The child does not inherit the lock fd (perl sets close-on-exec).
+use strict;
+use warnings;
+use Fcntl qw(:flock);
+
+die "usage: lockrun <lockfile> cmd... | lockrun --slots <dir> <n> cmd...\n" unless @ARGV >= 2;
+
+my $fh;
+if ($ARGV[0] eq '--slots') {
+    shift @ARGV;
+    my $dir = shift @ARGV;
+    my $n   = shift @ARGV;
+    die "lockrun: missing command\n" unless @ARGV;
+    mkdir $dir unless -d $dir;
+    my $waited = 0;
+    while (!$fh) {
+        for my $i (1 .. $n) {
+            open(my $f, '>>', "$dir/slot.$i") or die "lockrun: open $dir/slot.$i: $!\n";
+            if (flock($f, LOCK_EX | LOCK_NB)) {
+                $fh = $f;
+                last;
+            }
+            close $f;
+        }
+        last if $fh;
+        print STDERR "slot: all $n CPU slots busy, waiting ($waited s)...\n" if $waited % 60 == 0;
+        sleep 3;
+        $waited += 3;
+    }
+} else {
+    my $file = shift @ARGV;
+    open($fh, '>>', $file) or die "lockrun: open $file: $!\n";
+    unless (flock($fh, LOCK_EX | LOCK_NB)) {
+        print STDERR "lockrun: waiting for $file ...\n";
+        flock($fh, LOCK_EX) or die "lockrun: flock $file: $!\n";
+    }
+}
+
+my $pid = fork();
+die "lockrun: fork: $!\n" unless defined $pid;
+if ($pid == 0) {
+    exec { $ARGV[0] } @ARGV or do { print STDERR "lockrun: exec $ARGV[0]: $!\n"; exit 127 };
+}
+for my $sig (qw(INT TERM HUP)) {
+    $SIG{$sig} = sub { kill $sig, $pid };
+}
+waitpid($pid, 0);
+my $st = $?;
+exit(($st & 127) ? 128 + ($st & 127) : $st >> 8);
