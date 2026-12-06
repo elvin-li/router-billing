@@ -6,8 +6,7 @@ import (
 	"testing"
 )
 
-// /admin/audit should show the v0.86 action-frequency chips for actions
-// present in the filter window.
+// /admin/audit renders action-frequency chips for actions in the active filter window.
 func TestAdminAuditPageShowsActionFrequencyChips(t *testing.T) {
 	app := setupTestApp(t)
 	ctx := context.Background()

@@ -1,32 +1,33 @@
-// Live stats updates for the admin dashboard. Subscribes to
-// /admin/stats/stream (SSE) and patches the .stat-value cells in place.
+// Live SSE updater for /admin/macs stat cards via /admin/stats/stream.
 (function () {
   'use strict';
   if (!window.EventSource) return;
 
-  function nodeFor(metric) {
-    return document.querySelector(`.stat svg.spark[data-metric="${metric}"]`)
-      ?.closest('.stat')?.querySelector('.stat-value');
-  }
+  const METRICS = {
+    mac_total: (s) => String(s.total),
+    mac_active: (s) => String(s.active),
+    revenue_cents: (s) => '¥' + (s.revenue_cents / 100).toFixed(2),
+  };
 
-  function fmtYuan(cents) {
-    const y = (cents / 100).toFixed(2);
-    return '¥' + y;
+  const nodes = new Map();
+  for (const k of Object.keys(METRICS)) {
+    const n = document.querySelector(`.stat svg.spark[data-metric="${k}"]`)
+      ?.closest('.stat')?.querySelector('.stat-value');
+    if (n) nodes.set(k, n);
   }
+  if (!nodes.size) return;
+
+  const timers = new Map();
 
   function update(s) {
-    const map = {
-      mac_total: () => String(s.total),
-      mac_active: () => String(s.active),
-      revenue_cents: () => fmtYuan(s.revenue_cents),
-    };
-    for (const k of Object.keys(map)) {
-      const n = nodeFor(k);
-      if (n && n.textContent !== map[k]()) {
-        n.textContent = map[k]();
-        n.style.transition = 'background 0.5s';
-        n.style.background = 'rgba(99,102,241,0.15)';
-        setTimeout(() => { n.style.background = ''; }, 600);
+    for (const [k, n] of nodes) {
+      const val = METRICS[k](s);
+      if (n.textContent !== val) {
+        n.textContent = val;
+        n.style.transition = 'background-color 0.5s';
+        n.style.backgroundColor = 'rgba(99,102,241,0.15)';
+        clearTimeout(timers.get(k));
+        timers.set(k, setTimeout(() => { n.style.backgroundColor = ''; }, 600));
       }
     }
   }
@@ -36,4 +37,8 @@
     try { update(JSON.parse(ev.data)); } catch (_) {}
   });
   es.onerror = () => { /* browser auto-reconnects */ };
+  window.addEventListener('pagehide', () => {
+    es.close();
+    timers.forEach(clearTimeout);
+  });
 })();

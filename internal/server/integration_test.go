@@ -886,7 +886,7 @@ func TestAdminSessionRevoke(t *testing.T) {
 		t.Fatalf("revoke: %d (%s)", rr.Code, rr.Body.String())
 	}
 
-	// Victim's previously-valid cookie now bounces.
+	// Revoked victim session cookie is rejected.
 	res, _ = do(t, h, "GET", "/user/me", nil, victimJar)
 	if res.StatusCode != 303 {
 		t.Errorf("victim session should be dead; got %d", res.StatusCode)

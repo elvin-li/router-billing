@@ -1,6 +1,4 @@
-// Package sightings keeps a history of MACs seen on the paid interface so the
-// admin UI can suggest "recently seen but unsubscribed" devices even after
-// they leave the live ARP table.
+// Package sightings polls neighbor and DHCP tables to record recently seen devices.
 package sightings
 
 import (
@@ -13,13 +11,13 @@ import (
 	"router-billing/internal/dnsmasq"
 )
 
-// Tracker runs in the background and upserts entries into device_sightings.
+// Tracker polls ARP/NDP neighbors in the background and upserts device_sightings rows.
 type Tracker struct {
 	DB         *db.DB
 	Iface      string        // e.g. "br-paid"
 	LeasesPath string        // e.g. "/tmp/dhcp.leases"
 	Interval   time.Duration // poll cadence; default 30s
-	Retain     time.Duration // older sightings get purged; default 24h
+	Retain     time.Duration // sightings retention window; default 24h
 }
 
 func (t *Tracker) Run(ctx context.Context) {
@@ -29,11 +27,14 @@ func (t *Tracker) Run(ctx context.Context) {
 	if t.Retain <= 0 {
 		t.Retain = 24 * time.Hour
 	}
-	// Initial scan so a freshly-restarted server doesn't show empty.
+	// Populate sightings immediately on startup.
 	t.scan(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	tick := time.NewTicker(t.Interval)
 	defer tick.Stop()
-	purge := time.NewTicker(1 * time.Hour)
+	purge := time.NewTicker(time.Hour)
 	defer purge.Stop()
 	for {
 		select {
@@ -58,13 +59,22 @@ func (t *Tracker) scan(ctx context.Context) {
 		log.Printf("sightings: arp list: %v", err)
 		return
 	}
-	hosts := dnsmasq.HostnameByMAC(t.LeasesPath)
-	for _, e := range entries {
-		if e.MAC == "" {
-			continue
+	if len(entries) == 0 || ctx.Err() != nil {
+		return
+	}
+	var hosts map[string]string
+	if t.LeasesPath != "" {
+		hosts = dnsmasq.HostnameByMAC(t.LeasesPath)
+	}
+	items := make([]db.SightingInput, len(entries))
+	for i, e := range entries {
+		items[i] = db.SightingInput{
+			MAC:      e.MAC,
+			IP:       e.IP,
+			Hostname: hosts[e.MAC],
 		}
-		if err := t.DB.UpsertSighting(ctx, e.MAC, e.IP, hosts[e.MAC]); err != nil {
-			log.Printf("sightings: upsert %s: %v", e.MAC, err)
-		}
+	}
+	if err := t.DB.UpsertSightings(ctx, items); err != nil {
+		log.Printf("sightings: batch upsert: %v", err)
 	}
 }

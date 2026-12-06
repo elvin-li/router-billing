@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -372,7 +373,7 @@ func TestAdminCanResetUserTOTPWhenLocked(t *testing.T) {
 	adminJar := loginAdmin(t, h)
 	adminCSRF := adminJar[csrfCookieName]
 	res, _ := do(t, h, "POST", "/admin/users/reset-2fa",
-		url.Values{"_csrf": {adminCSRF}, "id": {itoa(int(userID))}}, adminJar)
+		url.Values{"_csrf": {adminCSRF}, "id": {strconv.FormatInt(userID, 10)}}, adminJar)
 	if res.StatusCode != 303 {
 		t.Fatalf("admin reset-2fa: %d", res.StatusCode)
 	}
@@ -409,7 +410,7 @@ func TestAdminReset2FANoOpForUserWithoutTOTP(t *testing.T) {
 	adminJar := loginAdmin(t, h)
 	adminCSRF := adminJar[csrfCookieName]
 	res, _ := do(t, h, "POST", "/admin/users/reset-2fa",
-		url.Values{"_csrf": {adminCSRF}, "id": {itoa(int(u.ID))}}, adminJar)
+		url.Values{"_csrf": {adminCSRF}, "id": {strconv.FormatInt(u.ID, 10)}}, adminJar)
 	// Should still succeed — ClearUserTOTP is a no-op if nothing is set, but
 	// the redirect path is the same.
 	if res.StatusCode != 303 {

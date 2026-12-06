@@ -1,12 +1,5 @@
-// router-billing portal service worker.
-//
-// Cache-first for static assets so the portal page repaint is instant after
-// the first visit. Network-first for everything else (api, admin, redeem)
-// because freshness matters more than offline access for those.
-//
-// Bumped CACHE on every release so old assets get evicted.
-
-const CACHE = 'rb-portal-v1';
+// Portal service worker: cache-first for /static/*, network passthrough otherwise.
+const CACHE = 'rb-portal-v2';
 const ASSETS = [
   '/static/style.css',
   '/static/portal.js',
@@ -31,15 +24,14 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
+  if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
 
-  // Static assets: cache-first, fall back to network on miss.
-  if (url.pathname.startsWith('/static/')) {
+  if (url.origin === self.location.origin && url.pathname.startsWith('/static/')) {
     event.respondWith(
       caches.match(event.request).then((hit) => {
         if (hit) return hit;
         return fetch(event.request).then((res) => {
-          // Only cache successful basic responses.
           if (res.ok && res.type === 'basic') {
             const clone = res.clone();
             caches.open(CACHE).then((c) => c.put(event.request, clone));
@@ -48,9 +40,5 @@ self.addEventListener('fetch', (event) => {
         });
       })
     );
-    return;
   }
-
-  // Everything else: network-first (passthrough; the portal page itself is
-  // small enough that re-fetching on each visit is fine).
 });

@@ -1,17 +1,13 @@
-// Package walledgarden lets unpaid devices on the paid SSID reach a short list
-// of admin-configured domains (typically WeChat / Alipay servers, NTP, captive
-// portal probes) so they can actually complete the payment flow.
-//
-// Mechanism: a separate nftables set `wg_paid` (type ipv4_addr) is matched
-// before the drop rule. We periodically resolve the configured domains and
-// keep the set in sync. Each element has a 24h timeout so dead IPs eventually
-// drain out.
+// Package walledgarden resolves configured domains on an interval and syncs
+// their IPv4 addresses into an nftables allowlist set (with 25h element timeouts)
+// so unpaid devices can reach payment and captive-portal endpoints.
 package walledgarden
 
 import (
 	"context"
 	"log"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -22,13 +18,13 @@ import (
 type Resolver struct {
 	FW              *firewall.Manager
 	SetName         string        // e.g. "wg_paid"
-	Domains         []string      // admin-supplied
+	Domains         []string      // configured hostnames
 	RefreshInterval time.Duration // default 5 minutes
-	// Lookup overrides DNS (used in tests). nil → net.DefaultResolver.
+	// Lookup overrides DNS resolution in tests; nil uses net.DefaultResolver.
 	Lookup func(ctx context.Context, host string) ([]string, error)
 
 	mu      sync.Mutex
-	lastIPs map[string]bool // most recent resolved set (lowercase host stripped, IPs)
+	lastIPs map[string]bool // most recently resolved IPv4 set
 }
 
 func (r *Resolver) Run(ctx context.Context) {
@@ -42,6 +38,9 @@ func (r *Resolver) Run(ctx context.Context) {
 		log.Printf("walledgarden: ensure set: %v", err)
 	}
 	r.refresh(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	t := time.NewTicker(r.RefreshInterval)
 	defer t.Stop()
 	for {
@@ -55,24 +54,60 @@ func (r *Resolver) Run(ctx context.Context) {
 }
 
 func (r *Resolver) refresh(ctx context.Context) {
-	resolved := map[string]bool{}
+	hosts := make([]string, 0, len(r.Domains))
+	seenHosts := make(map[string]struct{}, len(r.Domains))
 	for _, raw := range r.Domains {
-		host := strings.TrimSpace(strings.ToLower(raw))
+		host := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(raw)), "*.")
 		if host == "" {
 			continue
 		}
-		host = strings.TrimPrefix(host, "*.")
-		ips, err := r.lookup(ctx, host)
-		if err != nil {
-			log.Printf("walledgarden: lookup %s: %v", host, err)
+		if _, dup := seenHosts[host]; dup {
 			continue
 		}
-		for _, ip := range ips {
-			if net.ParseIP(ip) != nil && !strings.Contains(ip, ":") { // IPv4 only for now
-				resolved[ip] = true
-			}
-		}
+		seenHosts[host] = struct{}{}
+		hosts = append(hosts, host)
 	}
+	if len(hosts) == 0 {
+		return
+	}
+
+	r.mu.Lock()
+	hint := len(r.lastIPs)
+	r.mu.Unlock()
+
+	resolved := make(map[string]bool, hint)
+	var resMu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+
+	for _, host := range hosts {
+		if ctx.Err() != nil {
+			break
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(h string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
+			ips, err := r.lookup(ctx, h)
+			if err != nil {
+				log.Printf("walledgarden: lookup %s: %v", h, err)
+				return
+			}
+			resMu.Lock()
+			for _, ip := range ips {
+				if addr, err := netip.ParseAddr(ip); err == nil && addr.Is4() {
+					resolved[ip] = true
+				}
+			}
+			resMu.Unlock()
+		}(host)
+	}
+	wg.Wait()
+
 	if len(resolved) == 0 {
 		return
 	}

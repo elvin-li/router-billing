@@ -4,97 +4,125 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"net"
+	"net/netip"
 	"os/exec"
 	"strings"
 	"time"
 )
 
-// Entry is one ARP/neigh entry.
+// Entry represents one neighbor table entry.
 type Entry struct {
 	IP    string
 	MAC   string
 	State string // REACHABLE / STALE / DELAY / etc.
 }
 
-// Lookup returns the MAC for a single IPv4. "" if not found.
+// Lookup returns the uppercase MAC for ip, or "" if not found.
 func Lookup(ctx context.Context, ip string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	var out bytes.Buffer
-	cmd := exec.CommandContext(ctx, "ip", "neigh", "show", "to", ip)
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
+	out, err := runNeigh(ctx, 2*time.Second, "to", ip)
+	if err != nil {
 		return "", fmt.Errorf("ip neigh: %w", err)
 	}
-	for _, line := range strings.Split(out.String(), "\n") {
-		fields := strings.Fields(line)
-		for i := 0; i < len(fields)-1; i++ {
-			if fields[i] == "lladdr" {
-				return strings.ToUpper(fields[i+1]), nil
+	for rest := out; rest != ""; {
+		var line string
+		line, rest, _ = strings.Cut(rest, "\n")
+		prevLladdr := false
+		for line != "" {
+			var tok string
+			tok, line = nextField(line)
+			if tok == "" {
+				break
 			}
+			if prevLladdr {
+				return strings.ToUpper(tok), nil
+			}
+			prevLladdr = tok == "lladdr"
 		}
 	}
 	return "", nil
 }
 
-// ListOnInterface returns all neigh entries seen on the given interface (e.g. "br-paid").
-// Skips entries without an lladdr (FAILED / INCOMPLETE).
+// ListOnInterface returns reachable neighbor entries on iface (e.g. "br-paid"),
+// skipping entries without an lladdr (FAILED / INCOMPLETE).
 func ListOnInterface(ctx context.Context, iface string) ([]Entry, error) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	var out bytes.Buffer
-	cmd := exec.CommandContext(ctx, "ip", "neigh", "show", "dev", iface)
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
+	out, err := runNeigh(ctx, 3*time.Second, "dev", iface)
+	if err != nil {
 		return nil, fmt.Errorf("ip neigh show dev %s: %w", iface, err)
 	}
-	return parseNeighOutput(out.String()), nil
+	return parseNeighOutput(out), nil
 }
 
-// parseNeighOutput is the pure-function half of ListOnInterface so it can be
-// covered by tests without spawning `ip`. Returns entries in source order,
-// deduped by MAC (devices with both IPv4 and IPv6 neigh entries produce just
-// one Entry — the first seen).
+func runNeigh(ctx context.Context, timeout time.Duration, argKey, argVal string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var out bytes.Buffer
+	cmd := exec.CommandContext(ctx, "ip", "neigh", "show", argKey, argVal)
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
+// parseNeighOutput parses `ip neigh` output in source order, deduplicated by first-seen MAC.
 func parseNeighOutput(out string) []Entry {
 	if out == "" {
 		return nil
 	}
-	lines := strings.Split(out, "\n")
 	var entries []Entry
-	seen := map[string]bool{}
-	for _, line := range lines {
-		// Examples:
-		//   192.168.5.42 lladdr aa:bb:cc:dd:ee:ff REACHABLE
-		//   192.168.5.43 FAILED
-		//   fe80::1 lladdr aa:bb:cc:dd:ee:ff router STALE
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
+	var seen map[string]struct{}
+	for rest := out; rest != ""; {
+		var line string
+		line, rest, _ = strings.Cut(rest, "\n")
+		ipStr, rem := nextField(line)
+		if ipStr == "" || rem == "" {
 			continue
 		}
-		ipStr := fields[0]
-		if net.ParseIP(ipStr) == nil {
+		if addr, err := netip.ParseAddr(ipStr); err != nil || addr.Zone() != "" {
 			continue
 		}
 		var mac, state string
-		for i := 1; i < len(fields); i++ {
-			switch fields[i] {
+		prevLladdr := false
+		for rem != "" {
+			var tok string
+			tok, rem = nextField(rem)
+			if tok == "" {
+				break
+			}
+			if prevLladdr {
+				mac = strings.ToUpper(tok)
+				prevLladdr = false
+			}
+			switch tok {
 			case "lladdr":
-				if i+1 < len(fields) {
-					mac = strings.ToUpper(fields[i+1])
-				}
+				prevLladdr = true
 			case "REACHABLE", "STALE", "DELAY", "PROBE", "PERMANENT", "NOARP", "FAILED", "INCOMPLETE":
-				state = fields[i]
+				state = tok
 			}
 		}
 		if mac == "" || state == "FAILED" || state == "INCOMPLETE" {
 			continue
 		}
-		if seen[mac] {
+		if seen == nil {
+			seen = make(map[string]struct{}, 8)
+		} else if _, dup := seen[mac]; dup {
 			continue
 		}
-		seen[mac] = true
+		seen[mac] = struct{}{}
 		entries = append(entries, Entry{IP: ipStr, MAC: mac, State: state})
 	}
 	return entries
+}
+
+func nextField(s string) (field, rest string) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r') {
+		i++
+	}
+	s = s[i:]
+	j := 0
+	for j < len(s) && s[j] != ' ' && s[j] != '\t' && s[j] != '\r' {
+		j++
+	}
+	return s[:j], s[j:]
 }

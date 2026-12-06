@@ -6,58 +6,48 @@ import (
 	"net/http"
 )
 
-// CSRF — double-submit cookie pattern. SameSite=Lax on our session cookies
-// already blocks most cross-site POSTs, but this is belt-and-suspenders.
-//
-//   - Every response includes an `rb_csrf` cookie (set on first request).
-//   - Templates inject the cookie value via the {{csrf .}} helper
-//     (reads from request context).
-//   - Authed POST handlers reject when the form value (or X-CSRF-Token
-//     header) doesn't match the cookie.
-//
-// Skipped paths: /notify/* (signed by upstream), /metrics, /redeem,
-// /user/login, /user/register, /admin/login — for those the cookie still
-// gets set so subsequent authed pages have one.
+// Double-submit cookie CSRF protection:
+//   - Every response ensures an `rb_csrf` cookie exists.
+//   - Templates read `CSRFToken` from userCtx/adminCtx via csrfToken(r).
+//   - Authenticated POST handlers require matching `_csrf` form field or `X-CSRF-Token` header.
 const csrfCookieName = "rb_csrf"
 
 type ctxKey int
 
-const csrfCtxKey ctxKey = 1
+const (
+	csrfCtxKey ctxKey = iota + 1
+	authedUserCtxKey
+)
 
-// csrfMiddleware ensures every request has an rb_csrf cookie and exposes its
-// value via context for the template helper.
+// csrfMiddleware ensures every request has an rb_csrf cookie.
+// When the cookie is already present on the incoming request, no context allocation is needed.
 func csrfMiddleware(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := ""
 		if c, err := r.Cookie(csrfCookieName); err == nil && len(c.Value) >= 32 {
-			token = c.Value
-		} else {
-			token = randomToken(32)
-			http.SetCookie(w, &http.Cookie{
-				Name:     csrfCookieName,
-				Value:    token,
-				Path:     "/",
-				HttpOnly: false, // template helper reads it client-side (defense-in-depth, not a session secret)
-				Secure:   isHTTPS(r),
-				SameSite: http.SameSiteLaxMode,
-				MaxAge:   30 * 24 * 3600,
-			})
+			h.ServeHTTP(w, r)
+			return
 		}
+		token := randomToken(32)
+		setCookie(w, r, csrfCookieName, token, "/", 30*24*3600, false)
 		ctx := context.WithValue(r.Context(), csrfCtxKey, token)
 		h.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
-// csrfFromContext reads the token planted by the middleware.
+// csrfToken returns the active CSRF token from the incoming cookie or newly minted request context.
+func csrfToken(r *http.Request) string {
+	if c, err := r.Cookie(csrfCookieName); err == nil && len(c.Value) >= 32 {
+		return c.Value
+	}
+	return csrfFromContext(r.Context())
+}
+
 func csrfFromContext(ctx context.Context) string {
 	v, _ := ctx.Value(csrfCtxKey).(string)
 	return v
 }
 
-// verifyCSRF returns true if a POST request carries a matching csrf token in
-// either the `_csrf` form value or the `X-CSRF-Token` header.
-//
-// Non-POST requests are always allowed.
+// verifyCSRF reports whether a POST request carries a matching `_csrf` form field or `X-CSRF-Token` header.
 func verifyCSRF(r *http.Request) bool {
 	if r.Method != http.MethodPost {
 		return true

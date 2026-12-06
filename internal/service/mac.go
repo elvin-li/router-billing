@@ -11,11 +11,8 @@ import (
 	"router-billing/internal/models"
 )
 
-// MACService is the only place that mutates both DB and firewall together.
-//
-// FW is the firewall.API interface (not *firewall.Manager) so tests can
-// substitute a fake and so a future iptables backend slots in without
-// touching this file.
+// MACService coordinates MAC state mutations across the database and firewall.
+// FW uses firewall.API so nftables, iptables/ipset, and test fakes are interchangeable.
 type MACService struct {
 	DB *db.DB
 	FW firewall.API
@@ -25,11 +22,9 @@ func New(d *db.DB, fw firewall.API) *MACService {
 	return &MACService{DB: d, FW: fw}
 }
 
-// GrantFromOrder adds days to MAC's expiry then puts it into the firewall set.
-// If the order is linked to a user, that user becomes the MAC's owner.
+// GrantFromOrder extends the order's MAC subscription and adds it to the firewall set.
 func (s *MACService) GrantFromOrder(ctx context.Context, o *models.Order) error {
-	label := fmt.Sprintf("paid-%s", o.Plan)
-	m, err := s.DB.UpsertMAC(ctx, o.Mac, label, o.Days, o.UserID)
+	m, err := s.DB.UpsertMAC(ctx, o.Mac, "paid-"+o.Plan, o.Days, o.UserID)
 	if err != nil {
 		return fmt.Errorf("upsert mac: %w", err)
 	}
@@ -41,7 +36,7 @@ func (s *MACService) GrantFromOrder(ctx context.Context, o *models.Order) error 
 	return nil
 }
 
-// Extend is the admin-manual version of GrantFromOrder.
+// Extend upserts a MAC subscription by days and adds it to the firewall set.
 func (s *MACService) Extend(ctx context.Context, mac, label string, days int, userID *int64) (*models.MAC, error) {
 	m, err := s.DB.UpsertMAC(ctx, mac, label, days, userID)
 	if err != nil {
@@ -53,7 +48,7 @@ func (s *MACService) Extend(ctx context.Context, mac, label string, days int, us
 	return m, nil
 }
 
-// Revoke marks blocked + drops from firewall set.
+// Revoke marks mac as blocked in DB and removes it from the firewall set.
 func (s *MACService) Revoke(ctx context.Context, mac string) error {
 	if err := s.DB.SetMACStatus(ctx, mac, models.MACBlocked); err != nil {
 		return err
@@ -61,7 +56,7 @@ func (s *MACService) Revoke(ctx context.Context, mac string) error {
 	return s.FW.Remove(ctx, mac)
 }
 
-// Delete removes from DB + firewall.
+// Delete removes mac from both DB and the firewall set.
 func (s *MACService) Delete(ctx context.Context, mac string) error {
 	if err := s.DB.DeleteMAC(ctx, mac); err != nil {
 		return err
@@ -69,8 +64,7 @@ func (s *MACService) Delete(ctx context.Context, mac string) error {
 	return s.FW.Remove(ctx, mac)
 }
 
-// Replace transfers a user's remaining time from oldMac to newMac.
-// Both DB row and firewall set are updated atomically.
+// Replace transfers a user's remaining time from oldMac to newMac in DB and updates the firewall set.
 func (s *MACService) Replace(ctx context.Context, userID int64, oldMac, newMac, label string) (*models.MAC, error) {
 	m, err := s.DB.ReplaceMAC(ctx, userID, oldMac, newMac, label)
 	if err != nil {
@@ -91,20 +85,37 @@ func (s *MACService) Resync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	now := time.Now()
 	out := make([]string, 0, len(macs))
 	for _, m := range macs {
+		if m.ScheduleJSON != "" {
+			if sched, err := models.ParseSchedule(m.ScheduleJSON); err == nil && !sched.Active(now) {
+				continue
+			}
+		}
 		out = append(out, m.Mac)
 	}
 	return s.FW.Sync(ctx, out)
 }
 
-// EnforceSchedules runs forever, every minute applying any time-of-day
-// schedules attached to active MACs. Adds to the firewall set when the
-// schedule window opens, removes when it closes. Does NOT touch DB status.
+// ApplySchedule immediately adds or removes mac in the firewall according to sched at now.
+func (s *MACService) ApplySchedule(ctx context.Context, mac string, sched models.MacSchedule, now time.Time) {
+	if sched.Active(now) {
+		_ = s.FW.Add(ctx, mac)
+	} else {
+		_ = s.FW.Remove(ctx, mac)
+	}
+}
+
+// EnforceSchedules applies time-of-day schedules to active MACs every minute
+// without altering their DB status.
 func (s *MACService) EnforceSchedules(ctx context.Context) {
+	s.enforceSchedulesOnce(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
-	s.enforceSchedulesOnce(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -116,11 +127,30 @@ func (s *MACService) EnforceSchedules(ctx context.Context) {
 }
 
 func (s *MACService) enforceSchedulesOnce(ctx context.Context) {
-	now := time.Now()
 	macs, err := s.DB.ListActiveMACs(ctx)
 	if err != nil {
 		return
 	}
+	hasScheduled := false
+	for i := range macs {
+		if macs[i].ScheduleJSON != "" {
+			hasScheduled = true
+			break
+		}
+	}
+	if !hasScheduled {
+		return
+	}
+
+	var present map[string]struct{}
+	if cur, lerr := s.FW.List(ctx); lerr == nil {
+		present = make(map[string]struct{}, len(cur))
+		for _, addr := range cur {
+			present[addr] = struct{}{}
+		}
+	}
+
+	now := time.Now()
 	for _, m := range macs {
 		if m.ScheduleJSON == "" {
 			continue
@@ -131,10 +161,20 @@ func (s *MACService) enforceSchedulesOnce(ctx context.Context) {
 			continue
 		}
 		if sched.Active(now) {
+			if present != nil {
+				if _, ok := present[m.Mac]; ok {
+					continue
+				}
+			}
 			if err := s.FW.Add(ctx, m.Mac); err != nil {
 				log.Printf("schedule: add %s: %v", m.Mac, err)
 			}
 		} else {
+			if present != nil {
+				if _, ok := present[m.Mac]; !ok {
+					continue
+				}
+			}
 			if err := s.FW.Remove(ctx, m.Mac); err != nil {
 				log.Printf("schedule: remove %s: %v", m.Mac, err)
 			}
@@ -142,7 +182,7 @@ func (s *MACService) enforceSchedulesOnce(ctx context.Context) {
 	}
 }
 
-// ExpireDue marks expired DB rows and yanks them from firewall.
+// ExpireDue marks expired DB rows and removes them from the firewall set.
 func (s *MACService) ExpireDue(ctx context.Context) (int, error) {
 	expired, err := s.DB.ExpireDueMACs(ctx)
 	if err != nil {

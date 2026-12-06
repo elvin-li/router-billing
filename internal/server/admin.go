@@ -14,32 +14,28 @@ import (
 	"strings"
 	"time"
 
-	"router-billing/internal/arp"
 	"router-billing/internal/db"
-	"router-billing/internal/dnsmasq"
 	"router-billing/internal/models"
 	"router-billing/internal/notify"
 )
 
-const adminCookieName = "rb_admin"
-const adminPendingCookie = "rb_admin_pending"
+const (
+	adminCookieName    = "rb_admin"
+	adminPendingCookie = "rb_admin_pending"
+)
 
-// Admin session lifetime is config.Security.AdminSessionTTL() — defaults
-// to 12h, range 1..168 (1w). User session lifetime is .UserSessionTTL()
-// — defaults to 30d, range 1..365.
-
-// deviceView is one row in the /admin/devices table.
+// deviceView represents one row in the /admin/devices table.
 type deviceView struct {
 	MAC       string
 	IP        string
 	Hostname  string
-	Online    bool      // currently in ARP table
-	LastSeen  time.Time // from sightings table
-	Known     bool      // exists in macs table
-	Active    bool      // known + status=active + not expired
+	Online    bool
+	LastSeen  time.Time
+	Known     bool
+	Active    bool
 	Label     string
 	ExpiresAt time.Time
-	Bytes     uint64 // forwarded bytes (per-MAC counter from nftables)
+	Bytes     uint64
 	Packets   uint64
 }
 
@@ -58,28 +54,22 @@ func (a *App) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	u := r.PostForm.Get("username")
 	p := r.PostForm.Get("password")
-	if !a.adminLoginLimiter.allow(clientIP(r)) {
+	ip := clientIP(r)
+	if !a.adminLoginLimiter.allow(ip) {
 		a.render(w, "admin_login.html", map[string]any{"Error": "尝试过于频繁，请稍候再试"})
 		return
 	}
-	// SECURITY: per-username limiter too — a botnet rotating source IPs would
-	// otherwise blow through the per-IP budget. 5 attempts / 5 min per
-	// username is generous for fat-finger but stops sustained brute force.
 	if a.adminLoginByUser != nil && !a.adminLoginByUser.allow(u) {
 		a.render(w, "admin_login.html", map[string]any{"Error": "尝试过于频繁，请稍候再试"})
 		return
 	}
 	admin, ok := a.Cfg.AuthenticateAdminFull(u, p)
 	if !ok {
-		a.DB.Audit(r.Context(), "admin-attempt:"+u, "login_failed", "", clientIP(r))
+		a.DB.Audit(r.Context(), "admin-attempt:"+u, "login_failed", "", ip)
 		a.render(w, "admin_login.html", map[string]any{"Error": "用户名或密码错误"})
 		return
 	}
 
-	// If this admin has a TOTP secret configured, gate the real session
-	// behind a second-factor prompt. Stash a short-lived (5 min) pending
-	// session keyed by a separate cookie so the requireAdmin middleware
-	// can't be tricked into accepting half-authed traffic.
 	if admin.TOTPSecret != "" {
 		ptok := randomToken(32)
 		if err := a.DB.CreateSession(r.Context(), ptok, "pending_2fa", u, nil, 5*time.Minute); err != nil {
@@ -87,15 +77,7 @@ func (a *App) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "internal", http.StatusInternalServerError)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name:     adminPendingCookie,
-			Value:    ptok,
-			Path:     "/admin",
-			HttpOnly: true,
-			Secure:   isHTTPS(r),
-			SameSite: http.SameSiteLaxMode,
-			MaxAge:   300,
-		})
+		setCookie(w, r, adminPendingCookie, ptok, "/admin", 300, true)
 		http.Redirect(w, r, "/admin/login/2fa", http.StatusSeeOther)
 		return
 	}
@@ -103,9 +85,6 @@ func (a *App) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	a.issueAdminSession(w, r, u)
 }
 
-// issueAdminSession creates the real admin session row + cookie and bounces
-// the browser to the dashboard. Used both from the pure-password path and
-// from the 2FA-verified path.
 func (a *App) issueAdminSession(w http.ResponseWriter, r *http.Request, username string) {
 	ttl := a.Cfg.Security.AdminSessionTTL()
 	token := randomToken(32)
@@ -114,33 +93,16 @@ func (a *App) issueAdminSession(w http.ResponseWriter, r *http.Request, username
 		http.Error(w, "internal", http.StatusInternalServerError)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     adminCookieName,
-		Value:    token,
-		Path:     "/admin",
-		HttpOnly: true,
-		Secure:   isHTTPS(r),
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(ttl.Seconds()),
-	})
-	// Wipe any leftover pending cookie from the same browser.
-	http.SetCookie(w, &http.Cookie{
-		Name: adminPendingCookie, Value: "", Path: "/admin", MaxAge: -1, HttpOnly: true,
-	})
+	setCookie(w, r, adminCookieName, token, "/admin", int(ttl.Seconds()), true)
+	clearCookie(w, r, adminPendingCookie, "/admin")
 	a.DB.Audit(r.Context(), "admin:"+username, "login", "", "ip="+clientIP(r))
 	a.maybeAlertAdminLogin(r, username)
 	http.Redirect(w, r, "/admin/dashboard", http.StatusSeeOther)
 }
 
-// maybeAlertAdminLogin fires a fire-and-forget SMS to the configured
-// AdminLoginAlertPhone (if set + SMS is wired). Detached goroutine so
-// the actual login response isn't blocked on an upstream provider hiccup.
 func (a *App) maybeAlertAdminLogin(r *http.Request, username string) {
 	phone := a.Cfg.SMS.AdminLoginAlertPhone
-	if phone == "" {
-		return
-	}
-	if a.SMS == nil || !a.SMS.Available() {
+	if phone == "" || !a.smsAvailable() {
 		return
 	}
 	if !models.ValidPhone(phone) {
@@ -149,10 +111,6 @@ func (a *App) maybeAlertAdminLogin(r *http.Request, username string) {
 	}
 	ip := clientIP(r)
 	go func() {
-		// Detach from request context so an in-flight cookie-set + redirect
-		// doesn't cancel the upstream SMS request. 8s budget should cover
-		// the slowest happy path; provider HTTP clients have their own
-		// timeouts on top.
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		body := "【router-billing】管理员 " + username + " 于 " +
@@ -170,29 +128,21 @@ func (a *App) maybeAlertAdminLogin(r *http.Request, username string) {
 }
 
 func (a *App) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
-	c, _ := r.Cookie(adminCookieName)
-	if c != nil {
-		_ = a.DB.DeleteSession(r.Context(), c.Value)
+	if tok := cookieValue(r, adminCookieName); tok != "" {
+		_ = a.DB.DeleteSession(r.Context(), tok)
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     adminCookieName,
-		Value:    "",
-		Path:     "/admin",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   isHTTPS(r),
-	})
+	clearCookie(w, r, adminCookieName, "/admin")
 	http.Redirect(w, r, "/admin/login", http.StatusSeeOther)
 }
 
 func (a *App) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		c, err := r.Cookie(adminCookieName)
-		if err != nil || c.Value == "" {
+		tok := cookieValue(r, adminCookieName)
+		if tok == "" {
 			http.Redirect(w, r, "/admin/login", http.StatusSeeOther)
 			return
 		}
-		sess, err := a.DB.GetSession(r.Context(), c.Value)
+		sess, err := a.DB.GetSession(r.Context(), tok)
 		if err != nil {
 			http.Error(w, "session", http.StatusInternalServerError)
 			return
@@ -209,28 +159,18 @@ func (a *App) requireAdmin(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// adminCtx assembles common data passed to every admin template:
-// Version, Page (for sidebar highlight), flash messages from ?ok=/?err=,
-// and (v0.58) the small "attention" counters used as sidebar badges so
-// admins can spot work-needed pages without clicking through.
+// adminCtx assembles common template context for admin pages, including flash state,
+// CSRF token, attention counters, and sidebar badge counts.
 func (a *App) adminCtx(r *http.Request, page string, extra map[string]any) map[string]any {
-	// Sidebar attention badges. Best-effort — if the DB query errors, the
-	// badge silently disappears rather than 500-ing the page. The counts
-	// are already cheap (handled by Attention()) so this isn't a perf hit
-	// per render.
 	att, _ := a.DB.Attention(r.Context())
-
+	q := r.URL.Query()
 	out := map[string]any{
-		"Version": a.Version,
-		"Page":    page,
-		// OK carries the raw ok=... query value so templates can branch on it
-		// with `{{if eq .OK "reset_sms"}}`. Empty string is falsy in Go
-		// templates, so `{{if .OK}}` still works for generic-success blocks.
-		"OK":        r.URL.Query().Get("ok"),
-		"Err":       errLabel(r.URL.Query().Get("err")),
-		"CSRFToken": csrfFromContext(r.Context()),
-		// Sidebar badge counts. Templates use {{if .SidebarBadge_X}}
-		// {{.SidebarBadge_X}}{{end}} to conditionally render the chip.
+		"Version":             a.Version,
+		"Page":                page,
+		"OK":                  q.Get("ok"),
+		"Err":                 errLabel(q.Get("err")),
+		"CSRFToken":           csrfToken(r),
+		"Attention":           att,
 		"SidebarBadge_Macs":   att.ExpiringSoon,
 		"SidebarBadge_Orders": att.StalePending + att.FailedToday,
 		"SidebarBadge_Users":  att.SuspendedUsers,
@@ -243,7 +183,7 @@ func (a *App) adminCtx(r *http.Request, page string, extra map[string]any) map[s
 
 func errLabel(code string) string {
 	switch code {
-	case "":
+	case "", "revoked":
 		return ""
 	case "invalid_mac":
 		return "MAC 格式不正确"
@@ -261,23 +201,16 @@ func errLabel(code string) string {
 		return "退款失败：只能退款已支付的订单"
 	case "refund_failed":
 		return "退款失败：请查看服务日志"
-	case "revoked":
-		return ""
 	default:
 		return code
 	}
 }
 
 func (a *App) handleAdminMACs(w http.ResponseWriter, r *http.Request) {
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	status := strings.TrimSpace(r.URL.Query().Get("status"))
-	var macs []models.MAC
-	var err error
-	if q == "" && status == "" {
-		macs, err = a.DB.ListMACs(r.Context())
-	} else {
-		macs, err = a.DB.SearchMACs(r.Context(), q, status, 500)
-	}
+	u := r.URL.Query()
+	q := strings.TrimSpace(u.Get("q"))
+	status := strings.TrimSpace(u.Get("status"))
+	macs, err := a.queryFilteredMACs(r.Context(), q, status, 0, 500, 0)
 	if err != nil {
 		http.Error(w, "db", http.StatusInternalServerError)
 		return
@@ -286,13 +219,11 @@ func (a *App) handleAdminMACs(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("stats: %v", err)
 	}
-	att, _ := a.DB.Attention(r.Context())
 	planSales, _ := a.DB.PlanSalesSince(r.Context(), 30)
 	a.render(w, "admin_macs.html", a.adminCtx(r, "macs", map[string]any{
 		"MACs":      macs,
 		"Plans":     a.planViews(r.Context()),
 		"Stats":     stats,
-		"Attention": att,
 		"PlanSales": planSales,
 		"Now":       time.Now(),
 		"Query":     q,
@@ -301,82 +232,16 @@ func (a *App) handleAdminMACs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleAdminDevices(w http.ResponseWriter, r *http.Request) {
-	iface := a.Cfg.PaidIface
-	now := time.Now()
-
-	// 1) Live ARP for currently-online status.
-	entries, err := arp.ListOnInterface(r.Context(), iface)
-	if err != nil {
-		log.Printf("arp list %s: %v", iface, err)
-		// don't bail — sightings still have value
-		entries = nil
-	}
-	online := map[string]string{} // mac -> ip
-	for _, e := range entries {
-		online[e.MAC] = e.IP
-	}
-
-	// 2) Historical sightings (last 10 min).
-	sightings, _ := a.DB.ListRecentSightings(r.Context(), 10*time.Minute)
-
-	// 3) DHCP leases for hostnames.
-	hostnames := dnsmasq.HostnameByMAC(dnsmasq.DefaultLeasesPath)
-
-	// 4) Per-MAC nftables counters (bytes/packets through forward chain).
-	counters, _ := a.MACSvc.FW.Counters(r.Context())
-
-	// Merge: every sighted MAC + every online MAC.
-	seen := map[string]bool{}
-	devices := make([]deviceView, 0, len(sightings)+len(entries))
-
-	build := func(mac, ip, host string, lastSeen time.Time) {
-		if seen[mac] {
-			return
-		}
-		seen[mac] = true
-		dv := deviceView{MAC: mac, IP: ip, Hostname: host, LastSeen: lastSeen}
-		if onlineIP, ok := online[mac]; ok {
-			dv.Online = true
-			if dv.IP == "" {
-				dv.IP = onlineIP
-			}
-		}
-		if m, _ := a.DB.GetMAC(r.Context(), mac); m != nil {
-			dv.Known = true
-			dv.Label = m.Label
-			dv.ExpiresAt = m.ExpiresAt
-			dv.Active = m.Status == models.MACActive && m.ExpiresAt.After(now)
-		}
-		if c, ok := counters[mac]; ok {
-			dv.Bytes = c.Bytes
-			dv.Packets = c.Packets
-		}
-		devices = append(devices, dv)
-	}
-
-	for _, s := range sightings {
-		host := s.Hostname
-		if host == "" {
-			host = hostnames[s.MAC]
-		}
-		build(s.MAC, s.LastIP, host, s.LastSeen)
-	}
-	for _, e := range entries {
-		build(e.MAC, e.IP, hostnames[e.MAC], now)
-	}
-
-	// Sort: unsubscribed + online first, then unsubscribed offline, then subscribed.
+	devices := a.collectDevices(r.Context())
 	sortDevices(devices)
-
 	a.render(w, "admin_devices.html", a.adminCtx(r, "devices", map[string]any{
-		"Iface":       iface,
+		"Iface":       a.Cfg.PaidIface,
 		"Devices":     devices,
-		"AutoRefresh": 30, // seconds
+		"AutoRefresh": 30,
 	}))
 }
 
 func sortDevices(d []deviceView) {
-	// rank: lower is shown first
 	rank := func(v deviceView) int {
 		switch {
 		case !v.Active && v.Online:
@@ -389,7 +254,6 @@ func sortDevices(d []deviceView) {
 			return 3
 		}
 	}
-	// insertion sort — small lists, stable
 	for i := 1; i < len(d); i++ {
 		for j := i; j > 0 && rank(d[j]) < rank(d[j-1]); j-- {
 			d[j], d[j-1] = d[j-1], d[j]
@@ -397,16 +261,7 @@ func sortDevices(d []deviceView) {
 	}
 }
 
-// GET /admin/users/detail?id=<id>
-//
-// Per-user drill-down — everything we know about one account in one place:
-// profile (phone, suspended, 2FA enabled), all owned MACs (active + expired),
-// recent orders, active sessions, last 30 audit-log entries (both "user:<phone>"
-// successes and "user-attempt:<phone>" failures).
-//
-// Designed for the support workflow: a customer calls, admin opens this page,
-// can immediately see the relevant context without flipping between three other
-// pages.
+// handleAdminUserDetail renders GET /admin/users/detail?id=<id> with profile, MACs, orders, sessions, SMS logs, and audit history.
 func (a *App) handleAdminUserDetail(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
 	if id == 0 {
@@ -435,8 +290,6 @@ func (a *App) handleAdminUserDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	trustedDevices, _ := a.DB.ListTrustedDevices(r.Context(), id)
-	// v0.70: pull the user's SMS history so support can see what messages
-	// they've received without hopping to /admin/sms-log.
 	smsLogs, _ := a.DB.SearchSMSLogs(r.Context(), db.SMSLogFilter{
 		Phone: user.Phone,
 		Limit: 30,
@@ -450,63 +303,36 @@ func (a *App) handleAdminUserDetail(w http.ResponseWriter, r *http.Request) {
 		"BackupRemaining": backupCount,
 		"TrustedDevices":  trustedDevices,
 		"SMSLogs":         smsLogs,
-		"SMSAvailable":    a.SMS != nil && a.SMS.Available(),
-		"SMSProvider": func() string {
-			if a.SMS == nil {
-				return "none"
-			}
-			return a.SMS.Name()
-		}(),
+		"SMSAvailable":    a.smsAvailable(),
+		"SMSProvider":     a.smsProviderName(),
 	}))
 }
 
-// GET /admin/dashboard — landing page with today/week stats, attention
-// counts, recent activity, and quick links. The previous "/admin" redirect
-// pointed to /admin/macs, which is fine but buries the operational
-// summary that admins look at every morning.
+// handleAdminDashboard renders GET /admin/dashboard with operational KPIs, MoM deltas, plan sales, and recent audit activity.
 func (a *App) handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
 	stats, _ := a.DB.Stats(r.Context())
 	snap, _ := a.DB.DashboardSnapshot(r.Context())
-	att, _ := a.DB.Attention(r.Context())
 	planSales, _ := a.DB.PlanSalesSince(r.Context(), 30)
 	recent, _ := a.DB.SearchAudit(r.Context(), db.AuditFilter{Limit: 10})
 
 	a.render(w, "admin_dashboard.html", a.adminCtx(r, "dashboard", map[string]any{
-		"Stats":     stats,
-		"Snapshot":  snap,
-		"Attention": att,
-		"PlanSales": planSales,
-		"Recent":    recent,
-		// Month-over-month deltas — current 30d vs the preceding 30d. The
-		// "direction" field is a small string the template uses to pick a
-		// CSS class: "up" = green, "down" = red, "flat" = neutral, "new"
-		// = blue (current > 0 but previous was 0, so no percentage is
-		// meaningful).
+		"Stats":      stats,
+		"Snapshot":   snap,
+		"PlanSales":  planSales,
+		"Recent":     recent,
 		"RevenueMoM": momDelta(snap.Month30RevenueCents, snap.PrevMonth30RevenueCents),
 		"OrdersMoM":  momDelta(snap.Month30PaidOrders, snap.PrevMonth30PaidOrders),
 		"UsersMoM":   momDelta(snap.Month30NewUsers, snap.PrevMonth30NewUsers),
 	}))
 }
 
-// momDeltaInfo is the bundle the dashboard template renders next to each
-// 30-day stat. Percent is rounded to the nearest integer; Direction picks
-// the pill color.
 type momDeltaInfo struct {
 	Percent   int
 	Direction string // "up" | "down" | "flat" | "new" | "gone"
-	HasPrev   bool   // false when there was zero in the previous window
+	HasPrev   bool
 }
 
-// momDelta computes a month-over-month percentage and a direction sentinel
-// the template can switch on. Edge cases:
-//   - prev == 0, curr > 0  → "new"   (no percentage; both windows had real
-//     data + we just gained some, "+∞%" would be misleading)
-//   - prev == 0, curr == 0 → "flat"
-//   - prev > 0,  curr == 0 → "gone"  (-100%)
-//   - otherwise: signed integer percent.
-//
-// Pulled out into its own function so a single test can pin every edge
-// without having to drive the whole dashboard handler.
+// momDelta computes a rounded month-over-month percentage change and direction tag.
 func momDelta(curr, prev int) momDeltaInfo {
 	if prev == 0 && curr == 0 {
 		return momDeltaInfo{Direction: "flat"}
@@ -517,12 +343,9 @@ func momDelta(curr, prev int) momDeltaInfo {
 	if curr == 0 {
 		return momDeltaInfo{Percent: -100, Direction: "gone", HasPrev: true}
 	}
-	// Round to the nearest integer percent. Negative numbers floor toward
-	// zero in Go, but we want -7% not -8% so handle the sign explicitly.
 	num := (curr - prev) * 100
 	pct := num / prev
 	rem := num % prev
-	// Round half away from zero.
 	if rem*2 >= prev {
 		pct++
 	} else if -rem*2 >= prev {
@@ -538,43 +361,29 @@ func momDelta(curr, prev int) momDeltaInfo {
 	}
 }
 
-// /admin/users — list with optional ?q= phone search.
 func (a *App) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	u := r.URL.Query()
+	q := strings.TrimSpace(u.Get("q"))
 	users, err := a.DB.SearchUsers(r.Context(), q, 200)
 	if err != nil {
 		http.Error(w, "db", http.StatusInternalServerError)
 		return
 	}
-	macCount := map[int64]int{}
-	macs, _ := a.DB.ListMACs(r.Context())
-	for _, m := range macs {
-		if m.UserID != nil {
-			macCount[*m.UserID]++
-		}
-	}
-	// Allow the template to read raw query params (e.g. flash data from
-	// reset-password redirects). Keeps the data shape simple.
-	rawQuery := map[string]string{}
-	for k := range r.URL.Query() {
-		rawQuery[k] = r.URL.Query().Get(k)
+	macCount, _ := a.DB.CountMACsByUser(r.Context())
+	if macCount == nil {
+		macCount = map[int64]int{}
 	}
 	a.render(w, "admin_users.html", a.adminCtx(r, "users", map[string]any{
 		"Users":        users,
 		"MacCount":     macCount,
 		"Query":        q,
-		"Query0":       rawQuery,
-		"SMSAvailable": a.SMS != nil && a.SMS.Available(),
-		"SMSProvider": func() string {
-			if a.SMS == nil {
-				return "none"
-			}
-			return a.SMS.Name()
-		}(),
+		"Query0":       queryFirstMap(u),
+		"SMSAvailable": a.smsAvailable(),
+		"SMSProvider":  a.smsProviderName(),
 	}))
 }
 
-// POST /admin/users/suspend  {id, suspended:0|1}
+// handleAdminUserSuspend toggles user suspension and revokes active sessions on suspend.
 func (a *App) handleAdminUserSuspend(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
@@ -599,9 +408,6 @@ func (a *App) handleAdminUserSuspend(w http.ResponseWriter, r *http.Request) {
 	detail := ""
 	if suspend {
 		action = "user_suspend"
-		// SECURITY: also kill every active session for this user so they're
-		// logged out immediately instead of staying authed until their
-		// session naturally expires (could be ~30 days).
 		killed, err := a.DB.DeleteSessionsByUserID(r.Context(), id)
 		if err != nil {
 			log.Printf("suspend user %d: kill sessions: %v", id, err)
@@ -612,11 +418,7 @@ func (a *App) handleAdminUserSuspend(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin/users?ok=1", http.StatusSeeOther)
 }
 
-// POST /admin/users/reset-2fa  {id}
-// Wipes the user's TOTP secret + any half-enrolled pending secret so a
-// locked-out user (lost phone, no backup) can recover. Kills their sessions
-// too — anyone holding an authed cookie on the old 2FA-enrolled session
-// would otherwise keep working with no second factor.
+// handleAdminUserReset2FA clears a user's TOTP configuration and active sessions.
 func (a *App) handleAdminUserReset2FA(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
@@ -641,18 +443,15 @@ func (a *App) handleAdminUserReset2FA(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/users?err=internal", http.StatusSeeOther)
 		return
 	}
-	// Drop sessions defensively: cookie-stealing aside, an active
-	// post-2FA session would lose its "extra factor" property silently.
 	_, _ = a.DB.DeleteSessionsByUserID(r.Context(), id)
-	a.DB.Audit(r.Context(), "admin", "user_reset_2fa", strconv.FormatInt(id, 10),
+	idStr := strconv.FormatInt(id, 10)
+	a.DB.Audit(r.Context(), "admin", "user_reset_2fa", idStr,
 		"phone="+user.Phone+" ip="+clientIP(r))
-	http.Redirect(w, r, "/admin/users?ok=reset_2fa&reset_uid="+strconv.FormatInt(id, 10), http.StatusSeeOther)
+	http.Redirect(w, r, "/admin/users?ok=reset_2fa&reset_uid="+idStr, http.StatusSeeOther)
 }
 
-// POST /admin/users/reset-password  {id}
-// Generates a random 10-char temporary password, updates the user's hash,
-// invalidates all their sessions, returns the plain text via flash so the
-// admin can hand it over (won't be displayed again).
+// handleAdminUserResetPassword sets a temporary 10-character password, revokes sessions,
+// and delivers it via SMS or inline flash.
 func (a *App) handleAdminUserResetPassword(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
@@ -678,30 +477,26 @@ func (a *App) handleAdminUserResetPassword(w http.ResponseWriter, r *http.Reques
 		http.Redirect(w, r, "/admin/users?err=internal", http.StatusSeeOther)
 		return
 	}
-	// Invalidate any existing sessions so the old password is gone.
-	_, _ = a.DB.Exec(r.Context(), `DELETE FROM sessions WHERE kind='user' AND user_id = ?`, id)
+	_, _ = a.DB.DeleteSessionsByUserID(r.Context(), id)
+	idStr := strconv.FormatInt(id, 10)
+	ip := clientIP(r)
 
-	// If SMS is configured AND the admin checked "send via SMS", deliver
-	// the temp password to the user's phone instead of returning it in
-	// the redirect query. Falls back to the existing inline-display path
-	// when SMS isn't wired or delivery fails.
-	if r.PostForm.Get("via_sms") == "1" && a.SMS != nil && a.SMS.Available() {
+	if r.PostForm.Get("via_sms") == "1" && a.smsAvailable() {
 		if user, err := a.DB.GetUser(r.Context(), id); err == nil && user != nil {
-			sErr := a.SendSMS(r.Context(), user.Phone, tmpPwd)
-			if sErr == nil {
-				a.DB.Audit(r.Context(), "admin", "user_reset_password", strconv.FormatInt(id, 10),
-					"via=sms provider="+a.SMS.Name()+" ip="+clientIP(r))
-				http.Redirect(w, r, "/admin/users?ok=reset_sms&reset_uid="+strconv.FormatInt(id, 10), http.StatusSeeOther)
+			if sErr := a.SendSMS(r.Context(), user.Phone, tmpPwd); sErr == nil {
+				a.DB.Audit(r.Context(), "admin", "user_reset_password", idStr,
+					"via=sms provider="+a.SMS.Name()+" ip="+ip)
+				http.Redirect(w, r, "/admin/users?ok=reset_sms&reset_uid="+idStr, http.StatusSeeOther)
 				return
+			} else {
+				log.Printf("reset-password sms %s: %v — falling back to inline display", user.Phone, sErr)
 			}
-			log.Printf("reset-password sms %s: %v — falling back to inline display", user.Phone, sErr)
 		}
 	}
-	a.DB.Audit(r.Context(), "admin", "user_reset_password", strconv.FormatInt(id, 10), "via=inline ip="+clientIP(r))
-	http.Redirect(w, r, "/admin/users?reset_pwd="+url.QueryEscape(tmpPwd)+"&reset_uid="+strconv.FormatInt(id, 10), http.StatusSeeOther)
+	a.DB.Audit(r.Context(), "admin", "user_reset_password", idStr, "via=inline ip="+ip)
+	http.Redirect(w, r, "/admin/users?reset_pwd="+url.QueryEscape(tmpPwd)+"&reset_uid="+idStr, http.StatusSeeOther)
 }
 
-// POST /admin/users/delete  {id}
 func (a *App) handleAdminUserDelete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
@@ -725,6 +520,16 @@ func (a *App) handleAdminUserDelete(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin/users?ok=1", http.StatusSeeOther)
 }
 
+func (a *App) resolveFormDays(ctx context.Context, r *http.Request) int {
+	days, _ := strconv.Atoi(r.PostForm.Get("days"))
+	if days <= 0 {
+		if p, ok := a.effectivePlans(ctx)[r.PostForm.Get("plan")]; ok {
+			days = p.Days
+		}
+	}
+	return days
+}
+
 func (a *App) handleAdminMACAdd(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/macs", http.StatusSeeOther)
@@ -734,18 +539,12 @@ func (a *App) handleAdminMACAdd(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "form", http.StatusBadRequest)
 		return
 	}
-	raw := strings.TrimSpace(r.PostForm.Get("mac"))
-	mac, ok := models.NormalizeMAC(raw)
+	mac, ok := models.NormalizeMAC(r.PostForm.Get("mac"))
 	if !ok {
 		http.Redirect(w, r, redirectBack(r, "err=invalid_mac"), http.StatusSeeOther)
 		return
 	}
-	days, _ := strconv.Atoi(r.PostForm.Get("days"))
-	if days <= 0 {
-		if p, ok := a.effectivePlans(r.Context())[r.PostForm.Get("plan")]; ok {
-			days = p.Days
-		}
-	}
+	days := a.resolveFormDays(r.Context(), r)
 	if days <= 0 {
 		http.Redirect(w, r, redirectBack(r, "err=invalid_days"), http.StatusSeeOther)
 		return
@@ -759,8 +558,7 @@ func (a *App) handleAdminMACAdd(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, redirectBack(r, "err=internal"), http.StatusSeeOther)
 		return
 	}
-	ip := clientIP(r)
-	a.DB.Audit(r.Context(), "admin", "grant", mac, fmt.Sprintf("days=%d label=%s ip=%s", days, label, ip))
+	a.DB.Audit(r.Context(), "admin", "grant", mac, fmt.Sprintf("days=%d label=%s ip=%s", days, label, clientIP(r)))
 	a.Notifier.Send(notify.Event{Type: "grant", Actor: "admin", MAC: mac, Days: days, Detail: label})
 	http.Redirect(w, r, redirectBack(r, "ok=1"), http.StatusSeeOther)
 }
@@ -787,7 +585,6 @@ func (a *App) handleAdminMACDelete(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, redirectBack(r, "ok=1"), http.StatusSeeOther)
 }
 
-// POST /admin/macs/bulk  {action=delete|extend, days?, mac=...&mac=...}
 func (a *App) handleAdminMACBulk(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/macs", http.StatusSeeOther)
@@ -813,15 +610,15 @@ func (a *App) handleAdminMACBulk(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/macs?err=invalid_mac", http.StatusSeeOther)
 		return
 	}
-	var ok, fail int
+	var okCount, failCount int
 	switch action {
 	case "delete":
 		for _, m := range macs {
 			if err := a.MACSvc.Delete(r.Context(), m); err != nil {
 				log.Printf("bulk delete %s: %v", m, err)
-				fail++
+				failCount++
 			} else {
-				ok++
+				okCount++
 			}
 		}
 	case "extend":
@@ -833,9 +630,9 @@ func (a *App) handleAdminMACBulk(w http.ResponseWriter, r *http.Request) {
 		for _, m := range macs {
 			if _, err := a.MACSvc.Extend(r.Context(), m, "", days, nil); err != nil {
 				log.Printf("bulk extend %s: %v", m, err)
-				fail++
+				failCount++
 			} else {
-				ok++
+				okCount++
 			}
 		}
 	default:
@@ -843,8 +640,8 @@ func (a *App) handleAdminMACBulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.DB.Audit(r.Context(), "admin", "bulk_"+action, "",
-		fmt.Sprintf("ok=%d fail=%d", ok, fail))
-	http.Redirect(w, r, fmt.Sprintf("/admin/macs?ok=bulk&ok_n=%d&fail_n=%d", ok, fail), http.StatusSeeOther)
+		fmt.Sprintf("ok=%d fail=%d", okCount, failCount))
+	http.Redirect(w, r, fmt.Sprintf("/admin/macs?ok=bulk&ok_n=%d&fail_n=%d", okCount, failCount), http.StatusSeeOther)
 }
 
 func (a *App) handleAdminMACExtend(w http.ResponseWriter, r *http.Request) {
@@ -861,12 +658,7 @@ func (a *App) handleAdminMACExtend(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, redirectBack(r, "err=invalid_mac"), http.StatusSeeOther)
 		return
 	}
-	days, _ := strconv.Atoi(r.PostForm.Get("days"))
-	if days == 0 {
-		if p, ok := a.effectivePlans(r.Context())[r.PostForm.Get("plan")]; ok {
-			days = p.Days
-		}
-	}
+	days := a.resolveFormDays(r.Context(), r)
 	if days <= 0 {
 		http.Redirect(w, r, redirectBack(r, "err=invalid_days"), http.StatusSeeOther)
 		return
@@ -881,13 +673,7 @@ func (a *App) handleAdminMACExtend(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, redirectBack(r, "ok=1"), http.StatusSeeOther)
 }
 
-// POST /admin/macs/revoke  {mac}
-//
-// Marks a MAC as `blocked` and removes it from the firewall set without
-// deleting the row. Useful for "this MAC is connected with abuse — drop
-// it from paid access but keep the audit trail and any associated
-// orders". Reversible: a fresh payment / extend will flip it back to
-// active and re-add it to the firewall.
+// handleAdminMACRevoke marks a MAC as blocked and evicts it from the firewall set while retaining its DB row.
 func (a *App) handleAdminMACRevoke(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/macs", http.StatusSeeOther)
@@ -912,59 +698,24 @@ func (a *App) handleAdminMACRevoke(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleAdminOrders(w http.ResponseWriter, r *http.Request) {
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	status := strings.TrimSpace(r.URL.Query().Get("status"))
-	since := strings.TrimSpace(r.URL.Query().Get("since"))
-	until := strings.TrimSpace(r.URL.Query().Get("until"))
-	userIDStr := strings.TrimSpace(r.URL.Query().Get("user_id"))
-	var userID int64
-	if userIDStr != "" {
-		if n, err := strconv.ParseInt(userIDStr, 10, 64); err == nil && n > 0 {
-			userID = n
-		}
-	}
-	var orders []models.Order
-	var err error
-	if q == "" && status == "" && since == "" && until == "" && userID == 0 {
-		orders, err = a.DB.ListOrders(r.Context(), 200)
-	} else {
-		orders, err = a.DB.SearchOrdersFiltered(r.Context(), db.OrderFilter{
-			Q:      q,
-			Status: status,
-			Since:  since,
-			Until:  until,
-			UserID: userID,
-			Limit:  1000,
-		})
-	}
+	u := r.URL.Query()
+	orders, err := a.queryOrdersFromValues(r.Context(), u, 200, 1000)
 	if err != nil {
 		http.Error(w, "db", http.StatusInternalServerError)
 		return
 	}
-	rawQuery := map[string]string{}
-	for k := range r.URL.Query() {
-		rawQuery[k] = r.URL.Query().Get(k)
-	}
 	a.render(w, "admin_orders.html", a.adminCtx(r, "orders", map[string]any{
 		"Orders": orders,
-		"Query":  q,
-		"Status": status,
-		"Since":  since,
-		"Until":  until,
-		"UserID": userIDStr,
-		"Query0": rawQuery,
+		"Query":  strings.TrimSpace(u.Get("q")),
+		"Status": strings.TrimSpace(u.Get("status")),
+		"Since":  strings.TrimSpace(u.Get("since")),
+		"Until":  strings.TrimSpace(u.Get("until")),
+		"UserID": strings.TrimSpace(u.Get("user_id")),
+		"Query0": queryFirstMap(u),
 	}))
 }
 
-// GET /admin/macs/detail?mac=...
-//
-// Drilldown for a single MAC: current state, owner (if any), recent
-// orders that paid for it, and the audit timeline (grant/revoke/replace
-// rows tagged with this MAC).
-//
-// Support workflow: customer says "my phone isn't online" and reads off
-// their MAC. Admin pastes it into the URL, sees the full history without
-// hopping between /admin/users, /admin/orders, and /admin/audit.
+// handleAdminMACDetail renders GET /admin/macs/detail?mac=... with owner, sighting, order, and audit timeline data.
 func (a *App) handleAdminMACDetail(w http.ResponseWriter, r *http.Request) {
 	macStr := strings.TrimSpace(r.URL.Query().Get("mac"))
 	if macStr == "" {
@@ -985,15 +736,11 @@ func (a *App) handleAdminMACDetail(w http.ResponseWriter, r *http.Request) {
 	if m.UserID != nil {
 		owner, _ = a.DB.GetUser(r.Context(), *m.UserID)
 	}
-	// Last 50 orders that targeted this MAC.
 	orders, _ := a.DB.SearchOrders(r.Context(), normalized, "", 50)
-	// Audit rows targeting this MAC.
 	timeline, _ := a.DB.SearchAudit(r.Context(), db.AuditFilter{
 		Target: normalized,
 		Limit:  200,
 	})
-	// v0.73: last-seen from the device-sightings table so support can tell
-	// "is this device online right now?" without flipping to /admin/devices.
 	sighting, _ := a.DB.GetSightingForMAC(r.Context(), normalized)
 	a.render(w, "admin_mac_detail.html", a.adminCtx(r, "macs", map[string]any{
 		"MAC":      m,
@@ -1004,17 +751,7 @@ func (a *App) handleAdminMACDetail(w http.ResponseWriter, r *http.Request) {
 	}))
 }
 
-// GET /admin/orders/detail?order_no=...
-//
-// Single-order drilldown: the order row + linked MAC current state + the
-// audit timeline of everything that ever touched this order_no. Support
-// gets this URL from a customer's order email and sees the full history
-// without having to grep the audit table separately.
-//
-// The audit search is target=order_no (covers grant/refund rows) UNION
-// rows where detail mentions the order_no (covers manual notes that
-// reference it). Limited to 200 rows — orders this dense are vanishingly
-// rare.
+// handleAdminOrderDetail renders GET /admin/orders/detail?order_no=... with MAC state, audit rows, and webhook deliveries.
 func (a *App) handleAdminOrderDetail(w http.ResponseWriter, r *http.Request) {
 	orderNo := strings.TrimSpace(r.URL.Query().Get("order_no"))
 	if orderNo == "" {
@@ -1026,18 +763,11 @@ func (a *App) handleAdminOrderDetail(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/orders?err=not_found", http.StatusSeeOther)
 		return
 	}
-	// Current MAC state (may be nil if the MAC was deleted post-order — show
-	// the order row anyway so the audit trail still makes sense).
 	mac, _ := a.DB.GetMAC(r.Context(), order.Mac)
-
-	// Audit rows targeting this order_no specifically.
 	timeline, _ := a.DB.SearchAudit(r.Context(), db.AuditFilter{
 		Target: orderNo,
 		Limit:  200,
 	})
-	// v0.71: webhook deliveries that fired for this order's MAC. Useful for
-	// support to confirm "the downstream service was notified when this
-	// order paid." Limited to last 20 — older history is on /admin/webhook-log.
 	webhooks, _ := a.DB.SearchWebhookDeliveries(r.Context(), db.WebhookDeliveryFilter{
 		MAC:   order.Mac,
 		Limit: 20,
@@ -1051,17 +781,24 @@ func (a *App) handleAdminOrderDetail(w http.ResponseWriter, r *http.Request) {
 	}))
 }
 
-// POST /admin/orders/refund  {order_no, confirm_order_no, reason?}
-//
-// Marks a paid order as refunded AND rolls back the MAC's expires_at by
-// the order's `days` value (so a refund of a 30-day order pulls 30 days
-// off the MAC's clock). The actual gateway-side refund is out of band —
-// this handler just records the local-state transition once the merchant
-// has confirmed the upstream refund is done.
-//
-// Anti-fat-finger: the form must include `confirm_order_no` matching the
-// order_no exactly. The admin_orders.html template uses JS to demand the
-// user type it.
+func (a *App) refundOrderAndResync(ctx context.Context, orderNo, reason string) (*models.MAC, error) {
+	mac, err := a.DB.MarkOrderRefunded(ctx, orderNo, reason)
+	if err != nil {
+		return nil, err
+	}
+	if mac != nil && mac.Status == models.MACExpired {
+		go func(macStr string) {
+			if err := a.MACSvc.Resync(context.Background()); err != nil {
+				log.Printf("refund post-resync: %v", err)
+			} else {
+				log.Printf("refund: %s expired and removed from firewall", macStr)
+			}
+		}(mac.Mac)
+	}
+	return mac, nil
+}
+
+// handleAdminOrderRefund marks a paid order refunded, rolls back MAC subscription time, and triggers firewall resync if expired.
 func (a *App) handleAdminOrderRefund(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/orders", http.StatusSeeOther)
@@ -1073,19 +810,13 @@ func (a *App) handleAdminOrderRefund(w http.ResponseWriter, r *http.Request) {
 	}
 	orderNo := strings.TrimSpace(r.PostForm.Get("order_no"))
 	confirm := strings.TrimSpace(r.PostForm.Get("confirm_order_no"))
-	reason := strings.TrimSpace(r.PostForm.Get("reason"))
 	if orderNo == "" || orderNo != confirm {
 		http.Redirect(w, r, "/admin/orders?err=refund_confirm", http.StatusSeeOther)
 		return
 	}
-	if len(reason) > 200 {
-		reason = reason[:200]
-	}
-	mac, err := a.DB.MarkOrderRefunded(r.Context(), orderNo, reason)
-	if err != nil {
+	reason := truncateStr(r.PostForm.Get("reason"), 200)
+	if _, err := a.refundOrderAndResync(r.Context(), orderNo, reason); err != nil {
 		log.Printf("refund %s: %v", orderNo, err)
-		// Surface the error type so admins see "order is already refunded"
-		// vs. "order not found" — pretty straightforward triage.
 		msg := "refund_failed"
 		if strings.Contains(err.Error(), "not found") {
 			msg = "refund_no_order"
@@ -1095,33 +826,12 @@ func (a *App) handleAdminOrderRefund(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/orders?err="+msg, http.StatusSeeOther)
 		return
 	}
-	// If the MAC was rolled back into the past, the firewall reconciler
-	// needs a kick to revoke it from the active set immediately.
-	if mac != nil && mac.Status == models.MACExpired {
-		go func(macStr string) {
-			ctx := context.Background()
-			if err := a.MACSvc.Resync(ctx); err != nil {
-				log.Printf("refund post-resync: %v", err)
-			} else {
-				log.Printf("refund: %s expired and removed from firewall", macStr)
-			}
-		}(mac.Mac)
-	}
 	a.DB.Audit(r.Context(), "admin", "order_refunded", orderNo,
 		"reason="+reason+" ip="+clientIP(r))
 	http.Redirect(w, r, "/admin/orders?ok=refunded", http.StatusSeeOther)
 }
 
-// POST /admin/orders/cancel  {order_no}
-//
-// UI counterpart to v0.52's /api/admin/orders/cancel. Inline button on
-// each pending order row. Same atomic semantics — UPDATE WHERE
-// status='pending' so a race that just paid the order can't lose the
-// payment.
-//
-// Audited; on conflict (order already paid/refunded) redirects with
-// `err=not_pending` instead of a generic error so admins see a clear
-// message.
+// handleAdminOrderCancel atomically transitions a pending order to failed (POST /admin/orders/cancel).
 func (a *App) handleAdminOrderCancel(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/orders", http.StatusSeeOther)
@@ -1142,7 +852,6 @@ func (a *App) handleAdminOrderCancel(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/admin/orders?err=not_found", http.StatusSeeOther)
 			return
 		}
-		// Status mismatch (race or wrong starting state).
 		http.Redirect(w, r, "/admin/orders?err=not_pending", http.StatusSeeOther)
 		return
 	}
@@ -1151,12 +860,7 @@ func (a *App) handleAdminOrderCancel(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin/orders?ok=canceled", http.StatusSeeOther)
 }
 
-// POST /admin/orders/cancel-stale [optional hours form field]
-//
-// UI counterpart to v0.55's /api/admin/orders/cancel-stale. Inline button
-// on the orders page header. Defaults to 24 hours if the form omits
-// `hours`. Useful for ops who don't want to set up cron and just want a
-// one-click "kill all the abandoned-checkout backlog" affordance.
+// handleAdminOrderCancelStale marks pending orders older than hours (default 24, max 720) as failed.
 func (a *App) handleAdminOrderCancelStale(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/orders", http.StatusSeeOther)
@@ -1169,8 +873,7 @@ func (a *App) handleAdminOrderCancelStale(w http.ResponseWriter, r *http.Request
 	hours, _ := strconv.Atoi(r.PostForm.Get("hours"))
 	if hours <= 0 {
 		hours = 24
-	}
-	if hours > 720 {
+	} else if hours > 720 {
 		hours = 720
 	}
 	n, err := a.DB.CancelStalePendingOrders(r.Context(), time.Duration(hours)*time.Hour)
@@ -1188,13 +891,7 @@ func (a *App) handleAdminOrderCancelStale(w http.ResponseWriter, r *http.Request
 		http.StatusSeeOther)
 }
 
-// POST /admin/macs/notes  {mac, notes}
-//
-// Writes a free-text notes field onto the MAC row. Support context that
-// the (short) label can't carry — e.g. "customer reports high traffic
-// because they stream IPTV", "shared device, used by family". v0.82.
-//
-// Notes are capped at 1000 chars to keep audit detail strings reasonable.
+// handleAdminMACNotes updates free-text support notes (up to 1000 bytes) on a MAC row.
 func (a *App) handleAdminMACNotes(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/macs", http.StatusSeeOther)
@@ -1204,16 +901,12 @@ func (a *App) handleAdminMACNotes(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "form", http.StatusBadRequest)
 		return
 	}
-	macStr := strings.TrimSpace(r.PostForm.Get("mac"))
-	normalized, ok := models.NormalizeMAC(macStr)
+	normalized, ok := models.NormalizeMAC(r.PostForm.Get("mac"))
 	if !ok {
 		http.Redirect(w, r, "/admin/macs?err=bad_mac", http.StatusSeeOther)
 		return
 	}
-	notes := strings.TrimSpace(r.PostForm.Get("notes"))
-	if len(notes) > 1000 {
-		notes = notes[:1000]
-	}
+	notes := truncateStr(r.PostForm.Get("notes"), 1000)
 	if err := a.DB.SetMACNotes(r.Context(), normalized, notes); err != nil {
 		log.Printf("set mac notes %s: %v", normalized, err)
 		http.Redirect(w, r, "/admin/macs/detail?mac="+normalized+"&err=internal", http.StatusSeeOther)
@@ -1225,20 +918,18 @@ func (a *App) handleAdminMACNotes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleAdminResync(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
 	if err := a.MACSvc.Resync(r.Context()); err != nil {
 		log.Printf("admin resync: %v", err)
-		a.DB.Audit(r.Context(), "admin", "firewall_resync_failed", "", "err="+err.Error()+" ip="+clientIP(r))
+		a.DB.Audit(r.Context(), "admin", "firewall_resync_failed", "", "err="+err.Error()+" ip="+ip)
 		http.Redirect(w, r, "/admin/macs?err=internal", http.StatusSeeOther)
 		return
 	}
-	a.DB.Audit(r.Context(), "admin", "firewall_resync", "", "ip="+clientIP(r))
+	a.DB.Audit(r.Context(), "admin", "firewall_resync", "", "ip="+ip)
 	http.Redirect(w, r, "/admin/macs?ok=1", http.StatusSeeOther)
 }
 
-// redirectBack returns the Referer's path (only if it's /admin/*) with a
-// query suffix, falling back to /admin/macs. Used so a form on /admin/devices
-// returns to /admin/devices after submit, while a form on /admin/macs returns
-// to /admin/macs.
+// redirectBack returns the Referer path when under /admin/, falling back to /admin/macs.
 func redirectBack(r *http.Request, qs string) string {
 	target := "/admin/macs"
 	if u, err := url.Parse(r.Referer()); err == nil {

@@ -5,11 +5,8 @@ import (
 	"strings"
 )
 
-// NewBackend builds the right API impl based on the config backend name.
-// Defaults to nftables when empty/unknown (the modern OpenWrt default).
-//
-// `family` and `tableName` are only used by the nftables backend. `set` and
-// `iface` are shared by both. `dryRun` propagates to whichever backend.
+// NewBackend constructs an API implementation for backend ("nftables" or "iptables").
+// Empty backend defaults to nftables. family and tableName apply only to nftables.
 func NewBackend(backend, family, tableName, set, iface string, dryRun bool) (API, error) {
 	switch strings.ToLower(strings.TrimSpace(backend)) {
 	case "", "nft", "nftables":

@@ -71,7 +71,7 @@
               <td>{{.SortOrder}}</td>
               <td>{{if .Enabled}}<span class="pill active">启用</span>{{else}}<span class="pill expired">停用</span>{{end}}</td>
               <td class="row-actions">
-                <form method="post" action="/admin/plans/save" style="display:inline-flex;gap:4px;">
+                <form method="post" action="/admin/plans/save">
                   {{template "csrf" $}}
                   <input type="hidden" name="key" value="{{.Key}}">
                   <input type="hidden" name="label" value="{{.Label}}">

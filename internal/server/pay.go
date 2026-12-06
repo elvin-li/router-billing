@@ -11,8 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
-
 	"router-billing/internal/models"
 	"router-billing/internal/notify"
 	"router-billing/internal/pay"
@@ -33,16 +31,19 @@ type payCreateResp struct {
 	Days    int    `json:"days"`
 }
 
-// POST /api/pay/create  {mac, plan, provider}
+type orderStatusResp struct {
+	OrderNo   string             `json:"order_no"`
+	Status    models.OrderStatus `json:"status"`
+	MAC       string             `json:"mac,omitempty"`
+	ExpiresAt *time.Time         `json:"expires_at,omitempty"`
+}
+
+// handlePayCreate handles POST /api/pay/create {mac, plan, provider}.
 func (a *App) handlePayCreate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method", http.StatusMethodNotAllowed)
 		return
 	}
-	// Cheap defense against payment-intent flood from a single source — both
-	// WeChat and Alipay rate-limit downstream, but every flood-create costs
-	// us a sqlite write + outbound HTTPS roundtrip. 20/min/IP is generous
-	// for the worst legitimate user (fat-finger reload spam).
 	if a.payCreateLimiter != nil && !a.payCreateLimiter.allow(clientIP(r)) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{
 			"error": "请求过于频繁，请稍候再试",
@@ -67,13 +68,26 @@ func (a *App) handlePayCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未知套餐"})
 		return
 	}
-
-	// If the request carries a user session cookie, link the order to that user.
-	var userID *int64
-	if c, _ := r.Cookie(userCookieName); c != nil && c.Value != "" {
-		if sess, _ := a.DB.GetSession(r.Context(), c.Value); sess != nil && sess.Kind == "user" {
-			userID = sess.UserID
+	method := strings.ToLower(req.Provider)
+	switch method {
+	case "wechat":
+		if a.WeChat == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "微信支付未启用"})
+			return
 		}
+	case "alipay":
+		if a.Alipay == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "支付宝支付未启用"})
+			return
+		}
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未知支付方式"})
+		return
+	}
+
+	var userID *int64
+	if uid := a.currentUserID(r); uid != 0 {
+		userID = &uid
 	}
 
 	orderNo := newOrderNo()
@@ -84,7 +98,7 @@ func (a *App) handlePayCreate(w http.ResponseWriter, r *http.Request) {
 		Days:          plan.Days,
 		AmountCents:   plan.PriceCents,
 		Status:        models.OrderPending,
-		PaymentMethod: strings.ToLower(req.Provider),
+		PaymentMethod: method,
 		UserID:        userID,
 	}
 	if err := a.DB.CreateOrder(r.Context(), order); err != nil {
@@ -93,15 +107,10 @@ func (a *App) handlePayCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	subject := fmt.Sprintf("路由器上网-%s-%s", plan.Label, mac)
+	subject := "路由器上网-" + plan.Label + "-" + mac
 	var qrPayload string
-
-	switch order.PaymentMethod {
+	switch method {
 	case "wechat":
-		if a.WeChat == nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "微信支付未启用"})
-			return
-		}
 		res, err := a.WeChat.Precreate(r.Context(), orderNo, subject, plan.PriceCents)
 		if err != nil {
 			log.Printf("wechat precreate: %v", err)
@@ -110,10 +119,6 @@ func (a *App) handlePayCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		qrPayload = res.QRCode
 	case "alipay":
-		if a.Alipay == nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "支付宝支付未启用"})
-			return
-		}
 		res, err := a.Alipay.Precreate(r.Context(), orderNo, subject, plan.PriceCents)
 		if err != nil {
 			log.Printf("alipay precreate: %v", err)
@@ -121,23 +126,20 @@ func (a *App) handlePayCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		qrPayload = res.QRCode
-	default:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未知支付方式"})
-		return
 	}
 
 	writeJSON(w, http.StatusOK, payCreateResp{
 		OrderNo: orderNo,
 		QRCode:  qrPayload,
-		QRPNG:   fmt.Sprintf("/api/pay/qr?order_no=%s&payload=%s", orderNo, url.QueryEscape(qrPayload)),
-		Amount:  fmt.Sprintf("%d.%02d", plan.PriceCents/100, plan.PriceCents%100),
+		QRPNG:   "/api/pay/qr?order_no=" + orderNo + "&payload=" + url.QueryEscape(qrPayload),
+		Amount:  formatYuan(plan.PriceCents),
 		Plan:    req.Plan,
 		Days:    plan.Days,
 	})
 }
 
-// GET /api/pay/status?order_no=...
-// Opportunistically queries upstream if pending — gives us a webhook-free path.
+// handlePayStatus handles GET /api/pay/status?order_no=... and opportunistically
+// queries the payment provider when the order is pending.
 func (a *App) handlePayStatus(w http.ResponseWriter, r *http.Request) {
 	orderNo := r.URL.Query().Get("order_no")
 	if orderNo == "" {
@@ -154,20 +156,25 @@ func (a *App) handlePayStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if o.Status == models.OrderPending && a.shouldQueryNow(o) {
-		a.queryOrder(r.Context(), *o)
-		// re-read after possible mutation
-		if o2, err := a.DB.GetOrder(r.Context(), orderNo); err == nil && o2 != nil {
-			o = o2
+		if a.queryOrder(r.Context(), *o) {
+			if o2, err := a.DB.GetOrder(r.Context(), orderNo); err == nil && o2 != nil {
+				o = o2
+			}
 		}
 	}
-	resp := map[string]any{
-		"order_no": o.OrderNo,
-		"status":   o.Status,
-		"mac":      o.Mac,
+	a.writeOrderStatus(w, r, o)
+}
+
+func (a *App) writeOrderStatus(w http.ResponseWriter, r *http.Request, o *models.Order) {
+	resp := orderStatusResp{
+		OrderNo: o.OrderNo,
+		Status:  o.Status,
+		MAC:     o.Mac,
 	}
 	if o.Status == models.OrderPaid {
 		if mm, _ := a.DB.GetMAC(r.Context(), o.Mac); mm != nil {
-			resp["expires_at"] = mm.ExpiresAt
+			t := mm.ExpiresAt
+			resp.ExpiresAt = &t
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -180,42 +187,48 @@ func (a *App) shouldQueryNow(o *models.Order) bool {
 	return time.Since(*o.LastQueriedAt) > 2*time.Second
 }
 
-// queryOrder hits the upstream PSP and (if SUCCESS) finalizes.
-// Safe to call from both the periodic poller and the on-demand /status handler.
-func (a *App) queryOrder(ctx context.Context, o models.Order) {
-	var notice *pay.PaidNotice
-	var paid bool
-	var err error
+// queryOrder queries the upstream PSP and finalizes the order if paid.
+// Returns true when the order transitioned to paid.
+func (a *App) queryOrder(ctx context.Context, o models.Order) bool {
 	switch o.PaymentMethod {
 	case "wechat":
 		if a.WeChat == nil {
-			return
+			return false
 		}
-		notice, paid, err = a.WeChat.Query(ctx, o.OrderNo)
 	case "alipay":
 		if a.Alipay == nil {
-			return
+			return false
 		}
-		notice, paid, err = a.Alipay.Query(ctx, o.OrderNo)
 	default:
-		return
+		return false
 	}
 	_ = a.DB.MarkOrderQueried(ctx, o.OrderNo)
+
+	var (
+		notice *pay.PaidNotice
+		paid   bool
+		err    error
+	)
+	if o.PaymentMethod == "wechat" {
+		notice, paid, err = a.WeChat.Query(ctx, o.OrderNo)
+	} else {
+		notice, paid, err = a.Alipay.Query(ctx, o.OrderNo)
+	}
 	if err != nil {
 		log.Printf("pay-query %s/%s: %v", o.PaymentMethod, o.OrderNo, err)
-		return
+		return false
 	}
 	if !paid {
-		return
+		return false
 	}
 	if err := a.finalizeOrder(ctx, notice.OrderNo, notice.TradeNo); err != nil {
 		log.Printf("pay-query finalize %s: %v", notice.OrderNo, err)
+		return false
 	}
+	return true
 }
 
-// PollPendingOrders runs in the background. Picks up pending orders whose
-// last upstream query is stale and queries them. This gives us a working
-// payment flow even without an HTTPS webhook URL.
+// PollPendingOrders periodically queries upstream payment status for pending orders.
 func (a *App) PollPendingOrders(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 4 * time.Second
@@ -243,7 +256,7 @@ func (a *App) pollOnce(ctx context.Context) {
 	}
 }
 
-// POST /notify/wx
+// handleNotifyWeChat processes POST /notify/wx callbacks.
 func (a *App) handleNotifyWeChat(w http.ResponseWriter, r *http.Request) {
 	if a.WeChat == nil {
 		http.Error(w, "disabled", http.StatusServiceUnavailable)
@@ -254,30 +267,25 @@ func (a *App) handleNotifyWeChat(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read", http.StatusBadRequest)
 		return
 	}
-	// Verify the Wechatpay-Signature header (proves call is from WeChat) BEFORE
-	// trusting the body. Soft-fail on header verification — if the platform
-	// cert fetch failed, we still have AES-GCM body authentication. Log loudly.
+	// Verify Wechatpay-Signature first; soft-fail to AES-GCM body authentication if cert fetch fails.
 	if err := a.WeChat.VerifyNotifyHeaders(r.Context(), r.Header, body); err != nil {
 		log.Printf("wechat notify header verify failed (still trying AES-GCM): %v", err)
 	}
 	notice, err := a.WeChat.DecodeNotify(body)
 	if err != nil {
 		log.Printf("wechat notify decode: %v", err)
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{"code": "FAIL", "message": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "FAIL", "message": err.Error()})
 		return
 	}
 	if err := a.finalizeOrder(r.Context(), notice.OrderNo, notice.TradeNo); err != nil {
 		log.Printf("wechat finalize %s: %v", notice.OrderNo, err)
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]string{"code": "FAIL", "message": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "FAIL", "message": err.Error()})
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]string{"code": "SUCCESS"})
+	writeJSON(w, http.StatusOK, map[string]string{"code": "SUCCESS"})
 }
 
-// POST /notify/ali
+// handleNotifyAlipay processes POST /notify/ali callbacks.
 func (a *App) handleNotifyAlipay(w http.ResponseWriter, r *http.Request) {
 	if a.Alipay == nil {
 		http.Error(w, "disabled", http.StatusServiceUnavailable)
@@ -301,7 +309,7 @@ func (a *App) handleNotifyAlipay(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("success"))
 }
 
-// finalizeOrder marks the order paid and grants the MAC. Idempotent.
+// finalizeOrder idempotently marks the order paid and grants MAC access.
 func (a *App) finalizeOrder(ctx context.Context, orderNo, tradeNo string) error {
 	a.pollMu.Lock()
 	defer a.pollMu.Unlock()
@@ -316,7 +324,6 @@ func (a *App) finalizeOrder(ctx context.Context, orderNo, tradeNo string) error 
 	if err := a.MACSvc.GrantFromOrder(ctx, order); err != nil {
 		return err
 	}
-	// Wake any browser long-polling /api/pay/wait for this order.
 	a.signalOrder(orderNo)
 	a.DB.Audit(ctx, "webhook:"+order.PaymentMethod, "pay", order.Mac,
 		fmt.Sprintf("order=%s amount=%d", order.OrderNo, order.AmountCents))
@@ -337,6 +344,5 @@ func (a *App) finalizeOrder(ctx context.Context, orderNo, tradeNo string) error 
 }
 
 func newOrderNo() string {
-	u := strings.ReplaceAll(uuid.NewString(), "-", "")
-	return "B" + time.Now().UTC().Format("20060102150405") + u[:8]
+	return "B" + time.Now().UTC().Format("20060102150405") + randomToken(4)
 }

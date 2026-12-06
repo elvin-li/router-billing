@@ -1,6 +1,5 @@
 #!/bin/sh
-# 把当前目录的产物安装到 OpenWrt。
-# 在 router 上 cd 到解压目录后执行：sh install.sh
+# 安装 router-billing 到 OpenWrt（在解压目录执行：sh install.sh）。
 set -e
 
 PKG_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -17,13 +16,15 @@ for c in nft uci ip; do
 done
 
 log "创建目录"
-install -d /usr/bin /etc/router-billing /var/lib/router-billing \
-           /usr/share/router-billing/web/templates \
-           /usr/share/router-billing/web/static \
-           /etc/init.d /etc/uci-defaults
+mkdir -p /usr/bin /etc/router-billing /var/lib/router-billing \
+         /usr/share/router-billing/web/templates \
+         /usr/share/router-billing/web/static \
+         /etc/init.d /etc/uci-defaults
 
 log "复制二进制 -> /usr/bin/router-billing"
-install -m 0755 "${PKG_DIR}/router-billing" /usr/bin/router-billing
+cp "${PKG_DIR}/router-billing" /usr/bin/router-billing.tmp
+chmod 0755 /usr/bin/router-billing.tmp
+mv -f /usr/bin/router-billing.tmp /usr/bin/router-billing
 
 log "复制 web 资源 -> /usr/share/router-billing/web/"
 cp -r "${PKG_DIR}/web/templates/." /usr/share/router-billing/web/templates/
@@ -33,51 +34,50 @@ if [ -f /etc/router-billing/config.yaml ]; then
     log "已存在 /etc/router-billing/config.yaml，跳过覆盖"
 else
     log "首装：写入默认 config.yaml（请立即修改 admin.password）"
-    install -m 0644 "${PKG_DIR}/config.example.yaml" /etc/router-billing/config.yaml
+    cp "${PKG_DIR}/config.example.yaml" /etc/router-billing/config.yaml
+    chmod 0644 /etc/router-billing/config.yaml
 fi
 
-log "安装 init 脚本"
-install -m 0755 "${PKG_DIR}/openwrt/etc/init.d/router-billing" /etc/init.d/router-billing
-
-log "安装 firewall 辅助脚本 + secure-SSID 工具"
-install -d /usr/share/router-billing
-install -m 0755 "${PKG_DIR}/openwrt/usr/share/router-billing/firewall-billing.sh" \
-                /usr/share/router-billing/firewall-billing.sh
-install -m 0755 "${PKG_DIR}/openwrt/usr/share/router-billing/setup-secure-ssid.sh" \
-                /usr/share/router-billing/setup-secure-ssid.sh
+log "安装 init 脚本与辅助工具"
+cp "${PKG_DIR}/openwrt/etc/init.d/router-billing" /etc/init.d/router-billing
+cp "${PKG_DIR}/openwrt/usr/share/router-billing/firewall-billing.sh" \
+   "${PKG_DIR}/openwrt/usr/share/router-billing/setup-secure-ssid.sh" \
+   /usr/share/router-billing/
+chmod 0755 /etc/init.d/router-billing \
+           /usr/share/router-billing/firewall-billing.sh \
+           /usr/share/router-billing/setup-secure-ssid.sh
 
 UCI_DEFAULT=/etc/uci-defaults/99-router-billing-ssid
 WIFI_KEYS=/etc/router-billing/wifi-keys.txt
 if [ -f /etc/router-billing/.ssid_applied ]; then
     log "SSID 已配置过，跳过 uci-defaults"
 else
-    # Friends_WiFi must be encrypted — auto-generate a 12-char ASCII key if not
-    # supplied. Saved 0600 to /etc/router-billing/wifi-keys.txt so admin can recover it.
+    # 未提供 FREE_KEY 时自动生成 12 位字母数字密码
     if [ -z "${FREE_KEY}" ]; then
-        if command -v openssl >/dev/null 2>&1; then
-            FREE_KEY=$(openssl rand -base64 12 | tr -d '/+=' | cut -c1-12)
-        else
-            FREE_KEY=$(head -c 12 /dev/urandom | base64 | tr -d '/+=' | cut -c1-12)
-        fi
+        FREE_KEY=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 12)
         log "auto-generated Free_WiFi key: ${FREE_KEY}"
     fi
     GEN_FREE_KEY="${FREE_KEY}"
     export FREE_KEY
 
-    # Save keys to a root-only file so the admin can look them up later.
-    install -m 0600 /dev/null "${WIFI_KEYS}"
-    {
-        echo "# router-billing wifi keys (auto-generated at install)"
-        echo "# Mode 0600; show with: sudo cat ${WIFI_KEYS}"
-        echo "free_key=${FREE_KEY}"
-        [ -n "${PAID_SECURE_KEY}" ] && echo "paid_secure_key=${PAID_SECURE_KEY}"
-    } > "${WIFI_KEYS}"
+    # 以 0600 权限保存 WiFi 密码供管理员查阅
+    (
+        umask 077
+        {
+            echo "# router-billing wifi keys (mode 0600)"
+            echo "# View with: cat ${WIFI_KEYS}"
+            echo "free_key=${FREE_KEY}"
+            if [ -n "${PAID_SECURE_KEY}" ]; then
+                echo "paid_secure_key=${PAID_SECURE_KEY}"
+            fi
+        } > "${WIFI_KEYS}"
+    )
     chmod 0600 "${WIFI_KEYS}"
 
-    log "安装 uci-defaults 脚本（首次启动将创建 SSID）"
-    install -m 0755 "${PKG_DIR}/openwrt/etc/uci-defaults/99-router-billing-ssid" "$UCI_DEFAULT"
-    # 立刻应用一次
-    "$UCI_DEFAULT" && touch /etc/router-billing/.ssid_applied || \
+    log "初始化计费网络与无线 SSID"
+    cp "${PKG_DIR}/openwrt/etc/uci-defaults/99-router-billing-ssid" "$UCI_DEFAULT"
+    chmod 0755 "$UCI_DEFAULT"
+    "$UCI_DEFAULT" && rm -f "$UCI_DEFAULT" && touch /etc/router-billing/.ssid_applied || \
         log "warn: uci-defaults 失败，下次开机会重试"
 fi
 
@@ -99,7 +99,7 @@ cat <<EOF
     3. 后台地址：     http://<router-lan-ip>:8080/admin/login
     4. 用户中心：     http://<router-lan-ip>:8080/user/login
 
-  SSID（v0.9 模型）：
+  SSID 结构：
     Free_WiFi         (WPA2 加密 · 熟人 + 管理用 · 跟 lan 同网段 · 不计费)
                       密码：${GEN_FREE_KEY:-（已存在，见 ${WIFI_KEYS}）}
     Paid_WiFi         (开放 · 受 MAC 白名单 · 用于扫码付费)

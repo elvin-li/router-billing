@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/csv"
 	"errors"
 	"fmt"
 	"log"
@@ -16,66 +15,40 @@ import (
 	"router-billing/internal/voucher"
 )
 
-// -------- ADMIN --------
-
-// GET /admin/vouchers
-// POST /admin/vouchers/generate {count, days, batch, expires_days, label}
-// POST /admin/vouchers/revoke   {code}
-// GET  /admin/vouchers/export.csv?batch=...
+// handleAdminVouchers renders GET /admin/vouchers with visible-set counts and batch inventory.
 func (a *App) handleAdminVouchers(w http.ResponseWriter, r *http.Request) {
-	batch := r.URL.Query().Get("batch")
+	q := r.URL.Query()
+	batch := q.Get("batch")
 	list, err := a.DB.ListVouchers(r.Context(), batch, 500)
 	if err != nil {
 		http.Error(w, "db", http.StatusInternalServerError)
 		return
 	}
-	// Compute counts for the visible set (so admin sees redeemed vs unredeemed).
 	var total, redeemed, revoked, expired int
 	now := time.Now().UTC()
 	for _, v := range list {
 		total++
-		if v.Revoked {
+		switch voucherStatus(v, now) {
+		case "revoked":
 			revoked++
-			continue
-		}
-		if v.RedeemedAt != nil {
+		case "redeemed":
 			redeemed++
-			continue
-		}
-		if v.ExpiresAt != nil && v.ExpiresAt.Before(now) {
+		case "expired":
 			expired++
 		}
 	}
-	// Batch summary — independent of the per-row list above. Shows every
-	// batch's inventory at a glance for "how many of batch X are still
-	// usable" reconciliation.
 	batchStats, _ := a.DB.VoucherBatchStats(r.Context())
 
-	// Pass through raw query params so the import-result flash can read
-	// added=/failed= counts.
-	rawQuery := map[string]string{}
-	for k := range r.URL.Query() {
-		rawQuery[k] = r.URL.Query().Get(k)
-	}
 	a.render(w, "admin_vouchers.html", a.adminCtx(r, "vouchers", map[string]any{
 		"Vouchers":   list,
 		"Batch":      batch,
 		"Counts":     map[string]int{"total": total, "redeemed": redeemed, "revoked": revoked, "expired": expired, "unused": total - redeemed - revoked - expired},
 		"BatchStats": batchStats,
-		"Query0":     rawQuery,
+		"Query0":     queryFirstMap(q),
 	}))
 }
 
-// POST /admin/vouchers/import (form-encoded `bulk` textarea)
-//
-// Comma-separated CSV-ish import for codes that were printed offline.
-// Each line: `code,days[,label[,batch[,expires_at_RFC3339]]]`. Skips
-// blank lines and `# ...` comments. Codes go through voucher.Canon so
-// users can paste dashed forms.
-//
-// Returns to /admin/vouchers with added=N failed=M reasons in the flash.
-// Each created voucher is audited individually so the existing per-row
-// trail still works.
+// handleAdminVouchersImport imports comma-separated voucher lines (`code,days[,label[,batch[,expires_at]]]`).
 func (a *App) handleAdminVouchersImport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/vouchers", http.StatusSeeOther)
@@ -86,6 +59,7 @@ func (a *App) handleAdminVouchersImport(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	bulk := r.PostForm.Get("bulk")
+	ip := clientIP(r)
 	var added, failed int
 	for _, raw := range strings.Split(bulk, "\n") {
 		line := strings.TrimSpace(raw)
@@ -94,7 +68,7 @@ func (a *App) handleAdminVouchersImport(w http.ResponseWriter, r *http.Request) 
 		}
 		parts := strings.Split(line, ",")
 		code := voucher.Canon(parts[0])
-		if code == "" || len(code) < 6 {
+		if len(code) < 6 {
 			failed++
 			continue
 		}
@@ -124,7 +98,7 @@ func (a *App) handleAdminVouchersImport(w http.ResponseWriter, r *http.Request) 
 			continue
 		}
 		a.DB.Audit(r.Context(), "admin", "voucher_imported", code,
-			"days="+strconv.Itoa(days)+" batch="+batch+" ip="+clientIP(r))
+			"days="+strconv.Itoa(days)+" batch="+batch+" ip="+ip)
 		added++
 	}
 	http.Redirect(w, r, fmt.Sprintf("/admin/vouchers?ok=import&added=%d&failed=%d", added, failed), http.StatusSeeOther)
@@ -145,43 +119,11 @@ func (a *App) handleAdminVouchersGenerate(w http.ResponseWriter, r *http.Request
 	batch := strings.TrimSpace(r.PostForm.Get("batch"))
 	label := strings.TrimSpace(r.PostForm.Get("label"))
 
-	if count <= 0 || count > 1000 {
+	if count <= 0 || count > 1000 || days <= 0 {
 		http.Redirect(w, r, "/admin/vouchers?err=invalid_days", http.StatusSeeOther)
 		return
 	}
-	if days <= 0 {
-		http.Redirect(w, r, "/admin/vouchers?err=invalid_days", http.StatusSeeOther)
-		return
-	}
-	if batch == "" {
-		batch = "B" + time.Now().UTC().Format("20060102-150405")
-	}
-	var expires *time.Time
-	if expiresDays > 0 {
-		t := time.Now().UTC().AddDate(0, 0, expiresDays)
-		expires = &t
-	}
-
-	created := 0
-	for i := 0; i < count; i++ {
-		// Up to 3 retries on the very unlikely 12-char collision.
-		for try := 0; try < 3; try++ {
-			code, err := voucher.New()
-			if err != nil {
-				log.Printf("voucher gen: %v", err)
-				break
-			}
-			if _, err := a.DB.CreateVoucher(r.Context(), code, days, label, batch, expires); err != nil {
-				if strings.Contains(strings.ToLower(err.Error()), "unique") {
-					continue
-				}
-				log.Printf("voucher insert: %v", err)
-				break
-			}
-			created++
-			break
-		}
-	}
+	batch, created, _ := a.generateVoucherBatch(r.Context(), count, days, label, batch, expiresDays, false)
 	a.DB.Audit(r.Context(), "admin", "voucher_batch", batch,
 		fmt.Sprintf("count=%d days=%d", created, days))
 	http.Redirect(w, r, "/admin/vouchers?batch="+batch+"&ok=1", http.StatusSeeOther)
@@ -204,14 +146,7 @@ func (a *App) handleAdminVouchersRevoke(w http.ResponseWriter, r *http.Request) 
 	http.Redirect(w, r, redirectBack(r, "ok=1"), http.StatusSeeOther)
 }
 
-// POST /admin/vouchers/batch/revoke   {batch}
-//
-// Mass-revoke every still-usable voucher in a batch. Useful when a partner
-// deal falls through and the entire batch needs to be killed — clicking
-// each row's revoke button would take forever for a 500-row batch.
-// Redeemed vouchers are intentionally untouched (revoking those would
-// invalidate real usage). Returns to /admin/vouchers with revoked=N in the
-// flash so the UI can confirm the count.
+// handleAdminVoucherBatchRevoke revokes all unredeemed vouchers in a batch.
 func (a *App) handleAdminVoucherBatchRevoke(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/vouchers", http.StatusSeeOther)
@@ -222,8 +157,6 @@ func (a *App) handleAdminVoucherBatchRevoke(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	batch := strings.TrimSpace(r.PostForm.Get("batch"))
-	// Special "(no batch)" sentinel maps back to empty string for the DB
-	// query — that's what VoucherBatchStats labels the unbatched bucket.
 	if batch == "(no batch)" {
 		batch = ""
 	}
@@ -244,43 +177,27 @@ func (a *App) handleAdminVoucherBatchRevoke(w http.ResponseWriter, r *http.Reque
 		http.StatusSeeOther)
 }
 
-// GET /admin/vouchers/export.csv?batch=&status=
-//
-// status filter (optional): unused|redeemed|revoked|expired. Matches the
-// derived status the per-row CSV already emits, so an operator who
-// downloaded a previous export and filtered "status=redeemed" in Excel
-// can now ask for that directly. The filter happens in Go (since the
-// DB doesn't store the derived status column) — list size is capped
-// at 1000 by the underlying ListVouchers so the in-memory pass is fine.
+// handleAdminVouchersExport streams vouchers as CSV with optional batch and status filters.
 func (a *App) handleAdminVouchersExport(w http.ResponseWriter, r *http.Request) {
-	batch := r.URL.Query().Get("batch")
-	wantStatus := strings.TrimSpace(r.URL.Query().Get("status"))
+	q := r.URL.Query()
+	batch := q.Get("batch")
+	wantStatus := strings.TrimSpace(q.Get("status"))
 	list, err := a.DB.ListVouchers(r.Context(), batch, 1000)
 	if err != nil {
 		http.Error(w, "db", http.StatusInternalServerError)
 		return
 	}
 	stamp := time.Now().Format("20060102-150405")
-	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	filenameSuffix := batch
+	suffix := batch
 	if wantStatus != "" {
-		filenameSuffix = batch + "-" + wantStatus
+		suffix = batch + "-" + wantStatus
 	}
-	w.Header().Set("Content-Disposition",
-		fmt.Sprintf(`attachment; filename="vouchers-%s-%s.csv"`, filenameSuffix, stamp))
-	cw := csv.NewWriter(w)
+	cw := startCSV(w, fmt.Sprintf("vouchers-%s-%s.csv", suffix, stamp),
+		[]string{"code_pretty", "code", "days", "batch", "expires_at", "status", "redeemed_by_mac", "created_at"})
 	defer cw.Flush()
-	_ = cw.Write([]string{"code_pretty", "code", "days", "batch", "expires_at", "status", "redeemed_by_mac", "created_at"})
 	now := time.Now().UTC()
 	for _, v := range list {
-		status := "unused"
-		if v.Revoked {
-			status = "revoked"
-		} else if v.RedeemedAt != nil {
-			status = "redeemed"
-		} else if v.ExpiresAt != nil && v.ExpiresAt.Before(now) {
-			status = "expired"
-		}
+		status := voucherStatus(v, now)
 		if wantStatus != "" && status != wantStatus {
 			continue
 		}
@@ -301,31 +218,27 @@ func (a *App) handleAdminVouchersExport(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-// -------- PUBLIC / USER --------
-
-// GET /redeem — standalone page; works for unauthenticated users too.
-// The printed voucher carries a QR like http://router-ip:8080/redeem?code=XXX-XXX
+// handleRedeemPage renders GET /redeem for voucher redemption.
 func (a *App) handleRedeemPage(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
 	a.render(w, "redeem.html", map[string]any{
-		"Code":      r.URL.Query().Get("code"),
+		"Code":      q.Get("code"),
 		"MAC":       a.detectMAC(r),
 		"LoggedIn":  a.currentUserID(r) != 0,
-		"OK":        r.URL.Query().Get("ok"),
-		"Err":       r.URL.Query().Get("err"),
-		"Days":      r.URL.Query().Get("days"),
-		"ExpiresAt": r.URL.Query().Get("expires_at"),
+		"OK":        q.Get("ok"),
+		"Err":       q.Get("err"),
+		"Days":      q.Get("days"),
+		"ExpiresAt": q.Get("expires_at"),
 		"Version":   a.Version,
 	})
 }
 
-// POST /redeem  {code, mac?}
+// handleRedeem processes POST /redeem {code, mac?}.
 func (a *App) handleRedeem(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/redeem", http.StatusSeeOther)
 		return
 	}
-	// Rate-limit by client IP. 10 tries / 10 minutes is generous for honest
-	// fat-finger typos and prohibitive for brute-forcing the 12-char alphabet.
 	if a.redeemLimiter != nil && !a.redeemLimiter.allow(clientIP(r)) {
 		http.Redirect(w, r, "/redeem?err="+httpEsc("尝试过于频繁，请 10 分钟后再试"), http.StatusSeeOther)
 		return
@@ -350,7 +263,6 @@ func (a *App) handleRedeem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// User context: link the redemption (and the MAC ownership) to current user if logged in.
 	var userID *int64
 	if uid := a.currentUserID(r); uid != 0 {
 		userID = &uid
@@ -361,7 +273,6 @@ func (a *App) handleRedeem(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/redeem?code="+codeRaw+"&err="+httpEsc(redeemErrLabel(err)), http.StatusSeeOther)
 		return
 	}
-	// Apply the time to the MAC.
 	m, err := a.MACSvc.Extend(r.Context(), mac, "voucher:"+v.Batch, v.Days, userID)
 	if err != nil {
 		log.Printf("redeem extend %s: %v", mac, err)
@@ -369,14 +280,12 @@ func (a *App) handleRedeem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor := "user-anon"
-	if userID != nil {
-		actor = fmt.Sprintf("user:%d", *userID)
-	}
-	a.DB.Audit(r.Context(), actor, "redeem", mac, "voucher="+code)
 	uid := int64(0)
 	if userID != nil {
 		uid = *userID
+		actor = "user:" + strconv.FormatInt(uid, 10)
 	}
+	a.DB.Audit(r.Context(), actor, "redeem", mac, "voucher="+code)
 	a.Notifier.Send(notify.Event{
 		Type:    "redeem",
 		Actor:   actor,
@@ -386,9 +295,7 @@ func (a *App) handleRedeem(w http.ResponseWriter, r *http.Request) {
 		Voucher: code,
 	})
 
-	q := fmt.Sprintf("/redeem?ok=1&days=%d&expires_at=%s",
-		v.Days, m.ExpiresAt.Format("2006-01-02"))
-	http.Redirect(w, r, q, http.StatusSeeOther)
+	http.Redirect(w, r, "/redeem?ok=1&days="+strconv.Itoa(v.Days)+"&expires_at="+m.ExpiresAt.Format("2006-01-02"), http.StatusSeeOther)
 }
 
 func redeemErrLabel(err error) string {
@@ -406,13 +313,17 @@ func redeemErrLabel(err error) string {
 	}
 }
 
-// httpEsc is a tiny URL-encoder for our redirect query strings.
+// httpEsc escapes reserved ASCII query delimiters while passing UTF-8 runes through
+// for net/http.Redirect's standard URL serializer.
 func httpEsc(s string) string {
 	var b strings.Builder
+	b.Grow(len(s))
 	for _, r := range s {
 		switch r {
 		case '&', '?', '#', '=', '+', '%', ' ':
-			b.WriteString(fmt.Sprintf("%%%02X", r))
+			b.WriteByte('%')
+			b.WriteByte(hexUpper[byte(r)>>4])
+			b.WriteByte(hexUpper[byte(r)&0x0f])
 		default:
 			b.WriteRune(r)
 		}

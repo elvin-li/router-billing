@@ -5,77 +5,48 @@ import (
 	"net/http"
 	"strings"
 
-	"router-billing/internal/db"
 	"router-billing/internal/models"
 	"router-billing/internal/sms"
 )
 
-// GET /admin/sms-log — DB-backed delivery history for every provider,
-// plus the in-memory console ring buffer when the console provider is wired.
-//
-// Pre-v0.43 only the console provider's ring buffer was visible — useless
-// for Aliyun (no logs) and lost across restarts. The DB log is universal:
-// every SendSMS call records one row regardless of provider, so admins
-// can troubleshoot delivery weeks after the fact.
+// handleAdminSMSLog renders GET /admin/sms-log with persistent DB delivery logs
+// and the console provider's in-memory ring buffer when active.
 func (a *App) handleAdminSMSLog(w http.ResponseWriter, r *http.Request) {
 	var consoleRecords []sms.Record
-	var providerName string
-	available := false
-	if a.SMS != nil && a.SMS.Available() {
+	available := a.smsAvailable()
+	providerName := "none"
+	if available {
 		providerName = a.SMS.Name()
-		available = true
 		if c, ok := a.SMS.P.(*sms.Console); ok {
 			consoleRecords = c.Recent()
 		}
-	} else {
-		providerName = "none"
 	}
-	// DB-backed log, newest first. v0.68 wires the v0.45 SearchSMSLogs
-	// filter — phone + only_failed — through from the URL so admins can
-	// drill in without scraping the JSON endpoint.
-	phoneFilter := strings.TrimSpace(r.URL.Query().Get("phone"))
-	onlyFailed := r.URL.Query().Get("only_failed") == "1"
-	sinceFilter := strings.TrimSpace(r.URL.Query().Get("since"))
-	untilFilter := strings.TrimSpace(r.URL.Query().Get("until"))
-	dbLogs, _ := a.DB.SearchSMSLogs(r.Context(), db.SMSLogFilter{
-		Phone:      phoneFilter,
-		OnlyFailed: onlyFailed,
-		Since:      sinceFilter,
-		Until:      untilFilter,
-		Limit:      100,
-	})
-	// Pass through the raw query so the "reminders" flash can read
-	// sent/skipped/errored counts.
-	rawQuery := map[string]string{}
-	for k := range r.URL.Query() {
-		rawQuery[k] = r.URL.Query().Get(k)
-	}
+	q := r.URL.Query()
+	f := parseSMSLogFilter(q, 100)
+	dbLogs, _ := a.DB.SearchSMSLogs(r.Context(), f)
+
 	a.render(w, "admin_sms_log.html", a.adminCtx(r, "sms-log", map[string]any{
 		"Provider":         providerName,
 		"Records":          consoleRecords,
 		"DBLogs":           dbLogs,
 		"Available":        available,
-		"Query0":           rawQuery,
+		"Query0":           queryFirstMap(q),
 		"WindowDays":       a.Cfg.SMS.ExpiryReminderWindowDays(),
 		"ReminderDisabled": a.Cfg.SMS.ExpiryReminderDisable,
-		"PhoneFilter":      phoneFilter,
-		"OnlyFailed":       onlyFailed,
-		"Since":            sinceFilter,
-		"Until":            untilFilter,
+		"PhoneFilter":      f.Phone,
+		"OnlyFailed":       f.OnlyFailed,
+		"Since":            f.Since,
+		"Until":            f.Until,
 	}))
 }
 
-// POST /admin/sms-log/test  {phone, message}
-//
-// Sends a one-off SMS through whatever provider is wired. Lets the admin
-// verify credentials + signature without waiting for a real user-triggered
-// flow. Audited; rejected if no provider is configured.
+// handleAdminSMSTest sends a manual test SMS via the configured provider (POST /admin/sms-log/test).
 func (a *App) handleAdminSMSTest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/sms-log", http.StatusSeeOther)
 		return
 	}
-	if a.SMS == nil || !a.SMS.Available() {
+	if !a.smsAvailable() {
 		http.Redirect(w, r, "/admin/sms-log?err=sms_disabled", http.StatusSeeOther)
 		return
 	}
@@ -84,25 +55,24 @@ func (a *App) handleAdminSMSTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	phone := strings.TrimSpace(r.PostForm.Get("phone"))
-	msg := strings.TrimSpace(r.PostForm.Get("message"))
 	if !models.ValidPhone(phone) {
 		http.Redirect(w, r, "/admin/sms-log?err=bad_phone", http.StatusSeeOther)
 		return
 	}
+	ip := clientIP(r)
+	msg := truncateStr(r.PostForm.Get("message"), 500)
 	if msg == "" {
-		msg = "router-billing test message from " + clientIP(r)
+		msg = "router-billing test message from " + ip
 	}
-	if len(msg) > 500 {
-		msg = msg[:500]
-	}
+	provider := a.SMS.Name()
 	if err := a.SendSMS(r.Context(), phone, msg); err != nil {
 		log.Printf("admin sms test %s: %v", phone, err)
 		a.DB.Audit(r.Context(), "admin", "sms_test_failed", phone,
-			"provider="+a.SMS.Name()+" err="+err.Error()+" ip="+clientIP(r))
+			"provider="+provider+" err="+err.Error()+" ip="+ip)
 		http.Redirect(w, r, "/admin/sms-log?err=sms_failed", http.StatusSeeOther)
 		return
 	}
 	a.DB.Audit(r.Context(), "admin", "sms_test", phone,
-		"provider="+a.SMS.Name()+" ip="+clientIP(r))
+		"provider="+provider+" ip="+ip)
 	http.Redirect(w, r, "/admin/sms-log?ok=sent", http.StatusSeeOther)
 }

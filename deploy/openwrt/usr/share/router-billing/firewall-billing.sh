@@ -1,8 +1,8 @@
 #!/bin/sh
-# 维护 router-billing 用的 nftables 表 inet billing。
-#   apply  - 创建 table/set/chain（幂等）
-#   purge  - 删除整个 table
-# 服务启动前会调用 apply；卸载脚本会调用 purge。
+# 管理 router-billing 的 nftables 表 (inet billing)：
+#   apply - 幂等创建表/集合/链，清空链并重装规则（保留 @mac_paid 与 @wg_paid 集合内容）
+#   purge - 删除整张表
+# 服务启动前调用 apply；卸载脚本调用 purge。
 
 set -e
 
@@ -13,9 +13,7 @@ PAID_IFACE="${PAID_IFACE:-br-paid}"
 PORTAL_PORT="${PORTAL_PORT:-8080}"
 
 cmd_apply() {
-    # mac_paid : per-MAC allowlist, per-element bytes/packets counters
-    # wg_paid  : per-IP walled-garden allowlist for unpaid devices
-    #            (so they can reach WeChat/Alipay servers to actually pay)
+    # 1. 幂等声明表、集合与空链（保留已有集合元素）
     nft -f - <<NFT
 table ${TABLE_FAMILY} ${TABLE_NAME} {
     set ${SET_NAME} {
@@ -26,9 +24,22 @@ table ${TABLE_FAMILY} ${TABLE_NAME} {
         type ipv4_addr
         flags timeout
     }
-
     chain pre {
         type nat hook prerouting priority -1; policy accept;
+    }
+    chain billing_fwd {
+        type filter hook forward priority -1; policy accept;
+    }
+}
+NFT
+
+    # 2. 单独提交 flush 与规则重装（nftables 首次建表同一事务中不支持 flush 新链）
+    nft -f - <<NFT
+flush chain ${TABLE_FAMILY} ${TABLE_NAME} pre
+flush chain ${TABLE_FAMILY} ${TABLE_NAME} billing_fwd
+
+table ${TABLE_FAMILY} ${TABLE_NAME} {
+    chain pre {
         # 已付费 MAC：放行（不重定向）
         iifname "${PAID_IFACE}" ether saddr @${SET_NAME} return
         # 未付费但目标在 walled garden：放行（让支付/captive-portal 探测包通过）
@@ -38,8 +49,7 @@ table ${TABLE_FAMILY} ${TABLE_NAME} {
         iifname "${PAID_IFACE}" tcp dport 443 reject
     }
 
-    chain fwd {
-        type filter hook forward priority -1; policy accept;
+    chain billing_fwd {
         iifname "${PAID_IFACE}" ether saddr @${SET_NAME} return
         iifname "${PAID_IFACE}" ip daddr @wg_paid return
         iifname "${PAID_IFACE}" drop

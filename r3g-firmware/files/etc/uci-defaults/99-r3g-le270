@@ -1,0 +1,81 @@
+#!/bin/sh
+# First-boot UCI setup for Xiaomi Mi Router 3G (R3G v1) + LE270 USB modem (OpenWrt 24.10 DSA).
+
+uci -q delete network.wan_4g.dns || true
+
+# System timezone/hostname, LAN 192.168.2.1, and primary USB 4G WAN (metric 10).
+uci batch >/dev/null <<'EOF'
+set system.@system[0].hostname='OpenWrt-R3G'
+set system.@system[0].zonename='Asia/Shanghai'
+set system.@system[0].timezone='CST-8'
+commit system
+set network.lan.ipaddr='192.168.2.1'
+set network.wan.metric='20'
+set network.wan_4g='interface'
+set network.wan_4g.proto='dhcp'
+set network.wan_4g.device='usb0'
+set network.wan_4g.metric='10'
+set network.wan_4g.peerdns='0'
+add_list network.wan_4g.dns='223.5.5.5'
+add_list network.wan_4g.dns='119.29.29.29'
+set network.wan_4g.auto='1'
+commit network
+EOF
+
+# Add wan_4g to the 'wan' firewall zone.
+i=0
+while zone_name=$(uci -q get "firewall.@zone[$i].name"); do
+	if [ "$zone_name" = "wan" ]; then
+		case " $(uci -q get "firewall.@zone[$i].network") " in
+			*" wan_4g "*) ;;
+			*)
+				uci add_list "firewall.@zone[$i].network=wan_4g"
+				uci commit firewall
+				;;
+		esac
+		break
+	fi
+	i=$((i + 1))
+done
+
+# Enable dual-band merged Wi-Fi (2.4G + 5G) with 802.11r Fast Transition.
+NL='
+'
+WL_BATCH=""
+for r in 0 1; do
+	if uci -q get "wireless.radio${r}" >/dev/null; then
+		WL_BATCH="${WL_BATCH}set wireless.radio${r}.disabled='0'${NL}set wireless.radio${r}.country='CN'${NL}"
+	fi
+	if uci -q get "wireless.default_radio${r}" >/dev/null; then
+		WL_BATCH="${WL_BATCH}set wireless.default_radio${r}.ssid='OpenWrt-R3G'${NL}"
+		WL_BATCH="${WL_BATCH}set wireless.default_radio${r}.encryption='psk2'${NL}"
+		WL_BATCH="${WL_BATCH}set wireless.default_radio${r}.key='R3G-2026'${NL}"
+		WL_BATCH="${WL_BATCH}set wireless.default_radio${r}.ieee80211r='1'${NL}"
+		WL_BATCH="${WL_BATCH}set wireless.default_radio${r}.ft_over_ds='0'${NL}"
+		WL_BATCH="${WL_BATCH}set wireless.default_radio${r}.ft_psk_generate_local='1'${NL}"
+		WL_BATCH="${WL_BATCH}set wireless.default_radio${r}.mobility_domain='4f57'${NL}"
+	fi
+done
+if [ -n "$WL_BATCH" ]; then
+	uci batch >/dev/null <<EOF
+${WL_BATCH}commit wireless
+EOF
+fi
+
+# Guard chmod +x to avoid OverlayFS copy-up when SquashFS files are already executable.
+for f in /usr/sbin/le270-dial.sh /usr/sbin/le270-watchdog.sh /usr/sbin/le270-status.sh \
+         /etc/init.d/le270-modem /usr/sbin/wg-ddns-keepalive.sh; do
+	[ -f "$f" ] && [ ! -x "$f" ] && chmod +x "$f"
+done
+/etc/init.d/le270-modem enable
+
+# Configure 2-minute watchdog and WireGuard DDNS keepalive cron jobs.
+mkdir -p /etc/crontabs
+grep -q 'le270-watchdog.sh' /etc/crontabs/root 2>/dev/null || \
+	echo '*/2 * * * * /usr/sbin/le270-watchdog.sh' >> /etc/crontabs/root
+if [ -x /usr/sbin/wg-ddns-keepalive.sh ] && ! grep -q 'wg-ddns-keepalive.sh' /etc/crontabs/root 2>/dev/null; then
+	echo '*/2 * * * * /usr/sbin/wg-ddns-keepalive.sh' >> /etc/crontabs/root
+fi
+/etc/init.d/cron enable
+
+exit 0

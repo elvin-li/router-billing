@@ -16,9 +16,9 @@
         <div class="crumbs">线下卖卡，用户扫码或输入码激活上网时长</div>
       </div>
       {{if .Batch}}
-        <a href="/admin/vouchers/print?batch={{.Batch}}" target="_blank" class="btn primary small" style="width:auto;">打印本批</a>
-        <a href="/admin/vouchers/export.csv?batch={{.Batch}}" class="btn outline small" style="width:auto;">导出 CSV</a>
-        <a href="/admin/vouchers" class="btn ghost small" style="width:auto;">显示全部</a>
+        <a href="/admin/vouchers/print?batch={{.Batch}}" target="_blank" class="btn primary small">打印本批</a>
+        <a href="/admin/vouchers/export.csv?batch={{.Batch}}" class="btn outline small">导出 CSV</a>
+        <a href="/admin/vouchers" class="btn ghost small">显示全部</a>
       {{end}}
     </div>
 
@@ -34,8 +34,8 @@
       <div class="stat"><div class="stat-icon brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="2"/></svg></div><div class="stat-text"><span class="stat-label">本视图总数</span><span class="stat-value">{{.Counts.total}}</span></div></div>
       <div class="stat"><div class="stat-icon brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 12l2 2 4-4"/><rect x="2" y="3" width="20" height="18" rx="2"/></svg></div><div class="stat-text"><span class="stat-label">未使用</span><span class="stat-value">{{.Counts.unused}}</span></div></div>
       <div class="stat"><div class="stat-icon success"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg></div><div class="stat-text"><span class="stat-label">已兑换</span><span class="stat-value">{{.Counts.redeemed}}</span></div></div>
-      <div class="stat"><div class="stat-icon warning"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></div><div class="stat-text"><span class="stat-label">已过期</span><span class="stat-value">{{.Counts.expired}}</span></div></div>
-      <div class="stat"><div class="stat-icon danger"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg></div><div class="stat-text"><span class="stat-label">已作废</span><span class="stat-value">{{.Counts.revoked}}</span></div></div>
+      <div class="stat"><div class="stat-icon warning">{{template "icon-clock"}}</div><div class="stat-text"><span class="stat-label">已过期</span><span class="stat-value">{{.Counts.expired}}</span></div></div>
+      <div class="stat"><div class="stat-icon danger">{{template "icon-ban"}}</div><div class="stat-text"><span class="stat-label">已作废</span><span class="stat-value">{{.Counts.revoked}}</span></div></div>
     </div>
 
     <section class="admin-card">
@@ -84,7 +84,7 @@
             <button class="btn outline" type="submit">导入</button>
           </div>
         </form>
-        <p class="hint" style="font-size:12px; color:var(--text-soft); margin-top:8px;">
+        <p class="hint" style="font-size:12px; margin-top:8px;">
           适用于从其他系统迁移、或线下已经印过码的场景。重复 code 会失败计数。每条导入会写入审计日志。
         </p>
       </details>
@@ -92,7 +92,7 @@
 
     {{if .BatchStats}}
     <section class="admin-card">
-      <h2 style="margin-top:0;">按 batch 库存</h2>
+      <h2>按 batch 库存</h2>
       <p class="desc">每个 batch 的可用 / 已用 / 已撤销 / 已过期统计。点 batch 名查看具体码。</p>
       <div class="table-wrap">
         <table class="data">
@@ -107,7 +107,7 @@
               <td style="color:var(--text-soft);">{{.Revoked}}</td>
               <td style="color:var(--text-soft);">{{.Expired}}</td>
               <td style="color:var(--text-soft);">{{formatTime .Created}}</td>
-              <td><a href="/admin/vouchers/export.csv?batch={{.Batch}}" class="btn outline tiny" style="width:auto;">CSV</a></td>
+              <td><a href="/admin/vouchers/export.csv?batch={{.Batch}}" class="btn outline tiny">CSV</a></td>
               <td>
                 {{if .Unused}}
                 <form method="post" action="/admin/vouchers/batch/revoke"
@@ -115,7 +115,7 @@
                       style="display:inline;">
                   {{template "csrf" $}}
                   <input type="hidden" name="batch" value="{{.Batch}}">
-                  <button class="btn danger tiny" type="submit" style="width:auto;">作废 {{.Unused}}</button>
+                  <button class="btn danger tiny" type="submit">作废 {{.Unused}}</button>
                 </form>
                 {{else}}<span style="color:var(--text-soft);">—</span>{{end}}
               </td>

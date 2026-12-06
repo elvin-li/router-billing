@@ -9,10 +9,8 @@ import (
 
 func nowUTC() time.Time { return time.Now().UTC() }
 
-// Known MACs (in the macs table) should link to the v0.48 detail page
-// from /admin/devices. Unknown MACs (online but never authorized) stay
-// as plain text — clicking the unknown MAC would go to a 404 redirect,
-// which would be confusing.
+// Known MACs (in the macs table) link to their detail page from /admin/devices;
+// unknown MACs (online but unauthorized) render as plain text.
 func TestAdminDevicesPageLinksKnownMACToDetail(t *testing.T) {
 	app := setupTestApp(t)
 	ctx := context.Background()
@@ -28,8 +26,7 @@ func TestAdminDevicesPageLinksKnownMACToDetail(t *testing.T) {
 	jar := loginAdmin(t, h)
 	_, body := do(t, h, "GET", "/admin/devices", nil, jar)
 
-	// Accept both the unescaped colons and html/template's URL-context
-	// %3a encoding (same as v0.48/v0.71 tests).
+	// Accept both unescaped colons and html/template URL-encoded colons.
 	want1 := "/admin/macs/detail?mac=AA:BB:CC:00:21:01"
 	want2 := "/admin/macs/detail?mac=AA%3aBB%3aCC%3a00%3a21%3a01"
 	want3 := "/admin/macs/detail?mac=AA%3ABB%3ACC%3A00%3A21%3A01"

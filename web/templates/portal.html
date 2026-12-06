@@ -11,22 +11,15 @@
 </head>
 <body class="portal">
   <header class="portal-hero">
-    <div class="logo">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M5 12.55a11 11 0 0 1 14 0"/>
-        <path d="M1.42 9a16 16 0 0 1 21.16 0"/>
-        <path d="M8.53 16.11a6 6 0 0 1 6.95 0"/>
-        <line x1="12" y1="20" x2="12.01" y2="20"/>
-      </svg>
-    </div>
+    <div class="logo">{{template "icon-wifi"}}</div>
     <div style="flex:1;">
       <h1>WiFi 上网认证</h1>
       <p class="sub">按 MAC 收费 · 到期自动断开 · 熟人 WiFi 不受影响</p>
     </div>
     {{if .LoggedIn}}
-      <a href="/user/me" class="btn outline small" style="width:auto;">我的账号</a>
+      <a href="/user/me" class="btn outline small">我的账号</a>
     {{else}}
-      <a href="/user/login" class="btn outline small" style="width:auto;">登录</a>
+      <a href="/user/login" class="btn outline small">登录</a>
     {{end}}
   </header>
 
@@ -35,16 +28,10 @@
       <span class="section-label">你的设备 MAC</span>
       {{if .DetectedOK}}
         <div class="mac-chip">
-          <div class="badge">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="2" y="3" width="20" height="14" rx="2" ry="2"/>
-              <line x1="8" y1="21" x2="16" y2="21"/>
-              <line x1="12" y1="17" x2="12" y2="21"/>
-            </svg>
-          </div>
+          <div class="badge">{{template "icon-device"}}</div>
           <div class="text">
             <span class="lbl">已识别</span>
-            <span class="val" id="mac-value">{{.MAC}}</span>
+            <span class="val">{{.MAC}}</span>
           </div>
           <input type="hidden" id="mac-input" value="{{.MAC}}">
         </div>
@@ -116,7 +103,7 @@
       <h2 id="qr-title">扫码支付</h2>
       <p id="qr-amount" class="qr-amount">¥–.––</p>
       <div class="qr-frame"><img id="qr-image" alt="支付二维码"></div>
-      <p class="qr-tip" id="qr-tip">请使用对应 App 扫描上方二维码</p>
+      <p class="qr-tip">请使用对应 App 扫描上方二维码</p>
       <p id="qr-status" class="qr-status">等待支付…</p>
       <button id="qr-close" class="btn ghost">取消</button>
     </div>
@@ -124,13 +111,9 @@
 
   <script src="/static/portal.js" defer></script>
   <script>
-    // Register the service worker — gives the portal page near-instant
-    // repaint after first visit + asset cache survives WiFi disconnect.
-    // Failing registration is silent: the page still works as a plain SPA.
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/sw.js', { scope: '/' })
-          .catch(() => { /* portal works without it */ });
+        navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
       });
     }
   </script>

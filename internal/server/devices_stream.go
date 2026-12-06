@@ -3,61 +3,17 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"log"
 	"net/http"
 	"time"
-
-	"router-billing/internal/arp"
-	"router-billing/internal/dnsmasq"
-	"router-billing/internal/models"
 )
 
-// GET /admin/devices/stream — Server-Sent Events.
-// Pushes the device list every 5 seconds while the client is connected.
-// On the page side, JS replaces the table rows on each event so the admin
-// sees live updates without full-page reload.
+// handleAdminDevicesStream streams the live device list over SSE every 5 seconds.
 func (a *App) handleAdminDevicesStream(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-
-	send := func() {
-		devs := a.buildDeviceList(r.Context())
-		buf, _ := json.Marshal(devs)
-		fmt.Fprintf(w, "event: devices\ndata: %s\n\n", buf)
-		flusher.Flush()
-	}
-
-	send() // initial frame, no wait
-
-	t := time.NewTicker(5 * time.Second)
-	defer t.Stop()
-	// Heartbeat comment line every 25s keeps the connection alive through
-	// any proxies that might idle-time it out.
-	hb := time.NewTicker(25 * time.Second)
-	defer hb.Stop()
-
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-t.C:
-			send()
-		case <-hb.C:
-			fmt.Fprintf(w, ": heartbeat\n\n")
-			flusher.Flush()
-		}
-	}
+	serveSSE(w, r, "devices", 5*time.Second, func(ctx context.Context) ([]byte, error) {
+		return json.Marshal(a.buildDeviceList(ctx))
+	})
 }
 
-// deviceJSON is the wire format the SSE consumer expects.
 type deviceJSON struct {
 	MAC        string `json:"mac"`
 	IP         string `json:"ip"`
@@ -74,60 +30,28 @@ type deviceJSON struct {
 }
 
 func (a *App) buildDeviceList(ctx context.Context) []deviceJSON {
-	iface := a.Cfg.PaidIface
-	entries, err := arp.ListOnInterface(ctx, iface)
-	if err != nil {
-		log.Printf("stream: arp list: %v", err)
-	}
-	online := map[string]string{}
-	for _, e := range entries {
-		online[e.MAC] = e.IP
-	}
-	sightings, _ := a.DB.ListRecentSightings(ctx, 10*time.Minute)
-	hostnames := dnsmasq.HostnameByMAC(dnsmasq.DefaultLeasesPath)
-	counters, _ := a.MACSvc.FW.Counters(ctx)
-
-	seen := map[string]bool{}
-	out := make([]deviceJSON, 0, len(sightings)+len(entries))
-	now := time.Now()
-
-	add := func(mac, ip, host string, last time.Time) {
-		if seen[mac] {
-			return
+	views := a.collectDevices(ctx)
+	out := make([]deviceJSON, len(views))
+	for i, dv := range views {
+		dj := deviceJSON{
+			MAC:        dv.MAC,
+			IP:         dv.IP,
+			Hostname:   dv.Hostname,
+			Online:     dv.Online,
+			Known:      dv.Known,
+			Active:     dv.Active,
+			Label:      dv.Label,
+			LastSeenAt: dv.LastSeen.Local().Format("2006-01-02 15:04:05"),
+			Bytes:      dv.Bytes,
+			Packets:    dv.Packets,
 		}
-		seen[mac] = true
-		d := deviceJSON{
-			MAC: mac, IP: ip, Hostname: host,
-			LastSeenAt: last.Local().Format("2006-01-02 15:04:05"),
+		if dv.Known {
+			dj.ExpiresAt = formatTime(dv.ExpiresAt)
 		}
-		if onlineIP, ok := online[mac]; ok {
-			d.Online = true
-			if d.IP == "" {
-				d.IP = onlineIP
-			}
+		if dv.Bytes > 0 {
+			dj.BytesHuman = humanBytes(dv.Bytes)
 		}
-		if m, _ := a.DB.GetMAC(ctx, mac); m != nil {
-			d.Known = true
-			d.Label = m.Label
-			d.ExpiresAt = m.ExpiresAt.Local().Format("2006-01-02 15:04")
-			d.Active = m.Status == models.MACActive && m.ExpiresAt.After(now)
-		}
-		if c, ok := counters[mac]; ok {
-			d.Bytes = c.Bytes
-			d.Packets = c.Packets
-			d.BytesHuman = humanBytes(c.Bytes)
-		}
-		out = append(out, d)
-	}
-	for _, s := range sightings {
-		h := s.Hostname
-		if h == "" {
-			h = hostnames[s.MAC]
-		}
-		add(s.MAC, s.LastIP, h, s.LastSeen)
-	}
-	for _, e := range entries {
-		add(e.MAC, e.IP, hostnames[e.MAC], now)
+		out[i] = dj
 	}
 	return out
 }

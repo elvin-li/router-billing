@@ -6,9 +6,8 @@ import (
 	"testing"
 )
 
-// Dashboard's new v0.59 "过去 24 小时投递失败" attention panel should
-// appear when sms_log or webhook_deliveries have recent failures, and
-// stay hidden when both are clean.
+// Dashboard's "过去 24 小时投递失败" attention panel renders when sms_log or
+// webhook_deliveries have recent failures, and stays hidden when both are clean.
 func TestDashboardShowsObservabilityFailureAttention(t *testing.T) {
 	app := setupTestApp(t)
 	ctx := context.Background()

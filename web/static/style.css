@@ -1,7 +1,4 @@
-/* =========================================================================
-   router-billing — visual system
-   ========================================================================= */
-
+/* Design tokens & base reset */
 :root {
   --brand:        #4f46e5;
   --brand-light:  #6366f1;
@@ -27,14 +24,7 @@
   --danger:       #ef4444;
   --danger-soft:  #fee2e2;
 
-  --wx:           #07c160;
-  --wx-dark:      #06ad55;
-  --ali:          #1677ff;
-  --ali-dark:     #0e63d4;
-
   --radius:       16px;
-  --radius-sm:    10px;
-  --radius-xs:    6px;
 
   --shadow-sm:    0 1px 2px 0 rgba(15, 23, 42, 0.06);
   --shadow:       0 8px 24px -8px rgba(15, 23, 42, 0.10), 0 2px 6px -2px rgba(15, 23, 42, 0.05);
@@ -42,69 +32,18 @@
   --shadow-brand: 0 10px 30px -8px rgba(79, 70, 229, 0.45);
 }
 
-/* Dark mode — follows OS preference, no toggle needed. */
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg:           #0b1220;
-    --bg-tinted:    linear-gradient(180deg, #131c33 0%, #0b1220 320px);
-    --surface:      #131c33;
-
-    --text:         #e2e8f0;
-    --text-soft:    #94a3b8;
-    --text-muted:   #64748b;
-
-    --border:       #1f2a44;
-    --border-soft:  #1a2238;
-
-    --brand-soft:   #1e1f4d;
-    --success-soft: #0e2c1e;
-    --warning-soft: #2c1f0a;
-    --danger-soft:  #2c0e0e;
-
-    --shadow-sm:    0 1px 2px 0 rgba(0, 0, 0, 0.4);
-    --shadow:       0 8px 24px -8px rgba(0, 0, 0, 0.55), 0 2px 6px -2px rgba(0, 0, 0, 0.4);
-    --shadow-lg:    0 30px 60px -20px rgba(0, 0, 0, 0.7);
-    --shadow-brand: 0 10px 30px -8px rgba(79, 70, 229, 0.55);
-  }
-
-  /* Subtle adjustments so input fields don't blind in dark */
-  input, select, textarea { background: #0b1220; color: var(--text); border-color: var(--border) !important; }
-  .mac-chip {
-    background: linear-gradient(135deg, #1e1f4d 0%, #1a1c47 100%);
-    border-color: #2c2f6a;
-  }
-  .mac-chip .badge { background: #1a2238; color: var(--brand-light); }
-  .mac-manual { background: #2c1f0a; border-color: #5a3e15; color: #fde68a; }
-  .mac-manual input { background: #1a1410; }
-  .plan input:checked + .plan-card {
-    background: linear-gradient(135deg, #1e1f4d 0%, #131c33 60%);
-  }
-  .plan-card { background: var(--surface); }
-  .login-shell { background: radial-gradient(80% 60% at 50% 0%, #1e1f4d 0%, #0b1220 60%); }
-  table.data th { background: #0e1628; color: var(--text-soft); }
-  table.data tbody tr:hover { background: #0e1628; }
-  tr.paid    td { background: rgba(16,185,129,0.08); }
-  tr.pending td { background: rgba(245,158,11,0.08); }
-  tr.failed  td { background: rgba(239,68,68,0.08); }
-  table.data tbody tr.highlight {
-    background: linear-gradient(90deg, rgba(16,185,129,0.16) 0%, rgba(16,185,129,0) 60%);
-  }
-  /* Print page should always be light. */
-  @media print {
-    :root { --bg: #fff; --surface: #fff; --text: #000; --border: #ccc; }
-    body { background: #fff !important; color: #000 !important; }
-  }
-}
-
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; }
 
 html {
+  margin: 0;
+  padding: 0;
   -webkit-text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
 }
 
 body {
+  margin: 0;
+  padding: 0;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI",
                "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 15px;
@@ -125,9 +64,7 @@ input, select, button { font-family: inherit; }
   font-feature-settings: "tnum";
 }
 
-/* =========================================================================
-   PORTAL (mobile-first)
-   ========================================================================= */
+/* Captive portal & user views */
 body.portal {
   background: var(--bg-tinted);
   display: flex;
@@ -176,6 +113,8 @@ body.portal {
   width: 100%;
   margin-top: 16px;
 }
+
+.portal-wide { max-width: 680px; width: 100%; }
 
 .section + .section { margin-top: 22px; }
 .section-label {
@@ -256,7 +195,9 @@ body.portal {
   border: 2px solid var(--border);
   border-radius: 14px;
   background: #fff;
-  transition: all 0.18s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: border-color 0.18s cubic-bezier(0.4, 0, 0.2, 1),
+              background 0.18s cubic-bezier(0.4, 0, 0.2, 1),
+              box-shadow 0.18s cubic-bezier(0.4, 0, 0.2, 1);
   position: relative;
   overflow: hidden;
 }
@@ -267,7 +208,7 @@ body.portal {
   width: 18px; height: 18px;
   border: 2px solid var(--border);
   border-radius: 50%;
-  transition: all 0.18s;
+  transition: background-color 0.18s, border-color 0.18s, box-shadow 0.18s;
 }
 .plan input:checked + .plan-card {
   border-color: var(--brand);
@@ -297,7 +238,7 @@ body.portal {
   color: var(--text-soft);
 }
 
-/* Pay buttons */
+/* Buttons */
 .pay-stack { display: flex; flex-direction: column; gap: 10px; }
 .btn {
   display: inline-flex;
@@ -342,6 +283,7 @@ body.portal {
   background: #fff;
   color: var(--text);
   border: 1.5px solid var(--border);
+  transition: transform 0.06s, border-color 0.12s, color 0.12s, opacity 0.12s;
 }
 .btn.outline:hover { border-color: var(--brand); color: var(--brand); }
 .btn.small {
@@ -357,13 +299,11 @@ body.portal {
   width: auto;
 }
 
-.hint, .warn, .err {
+.hint {
   font-size: 12.5px;
   margin: 0;
+  color: var(--text-soft);
 }
-.hint { color: var(--text-soft); }
-.warn { color: #b45309; }
-.err  { color: var(--danger); }
 
 .portal-footer {
   margin-top: 24px;
@@ -371,9 +311,7 @@ body.portal {
   color: var(--text-muted);
 }
 
-/* =========================================================================
-   QR modal
-   ========================================================================= */
+/* QR modal */
 .modal {
   position: fixed; inset: 0;
   background: rgba(15, 23, 42, 0.55);
@@ -433,9 +371,7 @@ body.portal {
   to   { opacity: 1; transform: scale(1); }
 }
 
-/* =========================================================================
-   SUCCESS PAGE
-   ========================================================================= */
+/* Success page */
 .success-screen {
   text-align: center;
   max-width: 380px;
@@ -503,12 +439,8 @@ body.portal {
   100% { transform: scale(1.6); opacity: 0; }
 }
 
-/* =========================================================================
-   ADMIN
-   ========================================================================= */
-body.admin {
-  background: var(--bg);
-}
+/* Admin shell */
+body.admin { background: var(--bg); }
 
 .admin-shell {
   display: grid;
@@ -562,7 +494,7 @@ body.admin {
   border-radius: 8px;
   color: #cbd5e1;
   font-size: 14px;
-  transition: all 0.12s;
+  transition: background-color 0.12s, color 0.12s;
 }
 .admin-nav a svg { width: 16px; height: 16px; flex-shrink: 0; }
 .admin-nav a:hover { background: rgba(255, 255, 255, 0.06); color: #fff; }
@@ -572,9 +504,7 @@ body.admin {
   font-weight: 600;
 }
 
-/* Sidebar attention badge (v0.58). Right-aligned chip next to a nav entry
-   when there are work-needed items. Auto margin pushes it to the right
-   of the flex row. Color encodes urgency — amber for soft attention. */
+/* Right-aligned sidebar attention badge */
 .admin-nav a .sidebar-badge {
   margin-left: auto;
   min-width: 18px;
@@ -625,6 +555,14 @@ body.admin {
   color: var(--text-soft);
   font-size: 13px;
 }
+.crumbs code {
+  background: #f1f5f9;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-family: ui-monospace, monospace;
+  color: var(--text);
+}
 
 .admin-card {
   background: var(--surface);
@@ -645,7 +583,7 @@ body.admin {
   font-size: 13px;
 }
 
-/* Stats row */
+/* Stat cards & sparklines */
 .stats-row {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
@@ -672,7 +610,7 @@ body.admin {
 .stat-icon.success { background: var(--success-soft); color: var(--success); }
 .stat-icon.warning { background: var(--warning-soft); color: var(--warning); }
 .stat-icon.danger  { background: var(--danger-soft);  color: var(--danger); }
-.stat-text { display: flex; flex-direction: column; min-width: 0; }
+.stat-text { display: flex; flex-direction: column; position: relative; min-width: 0; flex: 1; }
 .stat-label { font-size: 12px; color: var(--text-soft); }
 .stat-value {
   font-size: 22px;
@@ -680,6 +618,13 @@ body.admin {
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
 }
+.stat svg.spark {
+  display: block;
+  margin-top: 4px;
+  color: var(--brand);
+  overflow: visible;
+}
+.stat-icon.success ~ .stat-text svg.spark { color: var(--success); }
 
 /* Forms */
 .form-grid {
@@ -741,12 +686,12 @@ table.data th {
 }
 table.data th:first-child, table.data td:first-child { padding-left: 14px; }
 table.data th:last-child,  table.data td:last-child  { padding-right: 14px; text-align: right; }
-table.data tbody tr {
-  border-bottom: 1px solid var(--border-soft);
-  transition: background 0.1s;
-}
+table.data tbody tr { transition: background-color 0.1s; }
 table.data tbody tr:hover { background: #f8fafc; }
-table.data tbody tr:last-child { border-bottom: none; }
+table.data tbody tr.highlight {
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.08) 0%, rgba(16, 185, 129, 0) 60%);
+  box-shadow: inset 3px 0 0 var(--success);
+}
 
 .pill {
   display: inline-flex;
@@ -766,18 +711,16 @@ table.data tbody tr:last-child { border-bottom: none; }
 .pill.active::before  { background: var(--success); }
 .pill.expired { background: #e5e7eb;            color: #4b5563; }
 .pill.expired::before { background: #9ca3af; }
-.pill.blocked { background: var(--danger-soft); color: #991b1b; }
+.pill.blocked { background: var(--danger-soft);  color: #991b1b; }
 .pill.blocked::before { background: var(--danger); }
 .pill.paid    { background: var(--success-soft); color: #065f46; }
 .pill.paid::before    { background: var(--success); }
 .pill.pending { background: var(--warning-soft); color: #92400e; }
 .pill.pending::before { background: var(--warning); }
-.pill.failed  { background: var(--danger-soft); color: #991b1b; }
+.pill.failed  { background: var(--danger-soft);  color: #991b1b; }
 .pill.failed::before  { background: var(--danger); }
 
-/* Month-over-month delta chips on /admin/dashboard. Smaller + chip-shaped
-   so multiple can sit on one line next to a stat value. The chip is
-   inline so labels reflow naturally. */
+/* Month-over-month delta chips */
 .mom-pill {
   display: inline-block;
   margin-left: 6px;
@@ -802,6 +745,23 @@ table.data tbody tr:last-child { border-bottom: none; }
   border-radius: 6px;
   font-size: 12px;
 }
+.row-actions select {
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  background: #fff;
+}
+
+.mac-note {
+  font-size: 11px;
+  color: var(--text-soft);
+  margin-top: 2px;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .empty-state {
   padding: 40px 20px !important;
@@ -821,8 +781,9 @@ table.data tbody tr:last-child { border-bottom: none; }
 }
 .flash.ok { background: var(--success-soft); color: #065f46; }
 .flash.err { background: var(--danger-soft); color: #991b1b; }
+.flash.portal-wide { margin-top: 12px; }
 
-/* Login screen */
+/* Login screens */
 .login-shell {
   min-height: 100vh;
   display: flex;
@@ -830,6 +791,11 @@ table.data tbody tr:last-child { border-bottom: none; }
   justify-content: center;
   padding: 20px;
   background: radial-gradient(80% 60% at 50% 0%, #e0e7ff 0%, #f5f7fb 60%);
+}
+body.portal .login-shell {
+  background: var(--bg-tinted);
+  min-height: auto;
+  padding: 32px 16px 60px;
 }
 .login-card {
   width: 100%;
@@ -862,40 +828,7 @@ table.data tbody tr:last-child { border-bottom: none; }
 .login-card form { text-align: left; }
 .login-card .field { margin-bottom: 12px; }
 
-/* =========================================================================
-   Responsive
-   ========================================================================= */
-@media (max-width: 720px) {
-  .admin-shell { grid-template-columns: 1fr; }
-  .admin-side {
-    position: relative;
-    height: auto;
-    padding: 12px 16px;
-    flex-direction: row;
-    align-items: center;
-    gap: 12px;
-    overflow-x: auto;
-  }
-  .admin-brand { border-bottom: none; padding: 0; margin: 0 12px 0 0; flex-shrink: 0; }
-  .admin-brand .sub { display: none; }
-  .admin-nav { display: flex; flex-direction: row; gap: 4px; flex: 1; }
-  .admin-nav a { padding: 6px 10px; font-size: 13px; }
-  .admin-nav a span { display: none; }
-  .admin-nav a svg { width: 18px; height: 18px; }
-  .admin-bottom { margin: 0 0 0 auto; padding: 0; border: none; }
-  .admin-bottom a { padding: 6px 10px; }
-  .admin-bottom span { display: none; }
-  .admin-main { padding: 18px 16px 40px; }
-}
-
-/* =========================================================================
-   Extras: live device highlight, refresh badge
-   ========================================================================= */
-table.data tbody tr.highlight {
-  background: linear-gradient(90deg, rgba(16, 185, 129, 0.08) 0%, rgba(16, 185, 129, 0) 60%);
-  box-shadow: inset 3px 0 0 var(--success);
-}
-
+/* Live refresh badge & bulk action bar */
 .auto-refresh {
   display: inline-flex;
   align-items: center;
@@ -918,25 +851,6 @@ table.data tbody tr.highlight {
   50%      { opacity: 1; }
 }
 
-.crumbs code {
-  background: #f1f5f9;
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 12px;
-  font-family: ui-monospace, monospace;
-  color: var(--text);
-}
-
-.row-actions select {
-  padding: 5px 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  font-size: 12px;
-  background: #fff;
-}
-.row-actions .pill + .pill { margin-left: 4px; }
-
-/* Bulk action bar (slides up from MAC table) */
 .bulk-bar {
   display: flex;
   align-items: center;
@@ -952,11 +866,8 @@ table.data tbody tr.highlight {
 }
 .bulk-bar #bulk-count { font-weight: 700; color: var(--brand); }
 @keyframes slideUp { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
-@media (prefers-color-scheme: dark) {
-  .bulk-bar { background: linear-gradient(135deg, #1e1f4d 0%, #161b3a 100%); border-color: #2c2f6a; }
-}
 
-/* Per-plan sales bars on dashboard */
+/* Per-plan sales bars */
 .plan-sales { display: flex; flex-direction: column; gap: 10px; }
 .plan-sales-row {
   display: grid;
@@ -966,13 +877,13 @@ table.data tbody tr.highlight {
 }
 .ps-name code {
   font-size: 13px;
-  background: var(--bg-soft);
+  background: var(--border-soft);
   padding: 2px 8px;
   border-radius: 4px;
 }
 .ps-bar {
   height: 22px;
-  background: var(--bg-soft);
+  background: var(--border-soft);
   border-radius: 6px;
   overflow: hidden;
 }
@@ -984,17 +895,7 @@ table.data tbody tr.highlight {
 }
 .ps-amt { font-size: 13px; text-align: right; font-variant-numeric: tabular-nums; }
 
-@media (prefers-color-scheme: dark) {
-  .ps-name code { background: #1a2238; }
-  .ps-bar { background: #1a2238; }
-}
-
-@media (max-width: 720px) {
-  .plan-sales-row { grid-template-columns: 70px 1fr 100px; gap: 8px; font-size: 12px; }
-  .ps-amt { font-size: 12px; }
-}
-
-/* Attention panel — pulses subtly when there's something to look at */
+/* Attention panel */
 .attention {
   background: linear-gradient(135deg, #fef3c7 0%, #fde68a 100%);
   border: 1px solid #f59e0b;
@@ -1023,14 +924,40 @@ table.data tbody tr.highlight {
   padding: 8px 12px;
   font-size: 13px;
   color: #78350f;
-  text-decoration: none;
   border: 1px solid rgba(245,158,11,0.3);
   transition: transform 0.1s, box-shadow 0.1s;
 }
 .attention-item strong { font-size: 16px; margin-right: 4px; color: #b45309; }
-.attention-item:hover { transform: translateY(-1px); box-shadow: 0 4px 8px rgba(245,158,11,0.2); text-decoration: none; }
+.attention-item:hover { transform: translateY(-1px); box-shadow: 0 4px 8px rgba(245,158,11,0.2); }
 
+/* Dark mode */
 @media (prefers-color-scheme: dark) {
+  :root {
+    --bg:           #0b1220;
+    --bg-tinted:    linear-gradient(180deg, #131c33 0%, #0b1220 320px);
+    --surface:      #131c33;
+
+    --text:         #e2e8f0;
+    --text-soft:    #94a3b8;
+    --text-muted:   #64748b;
+
+    --border:       #1f2a44;
+    --border-soft:  #1a2238;
+
+    --brand-soft:   #1e1f4d;
+    --success-soft: #0e2c1e;
+    --warning-soft: #2c1f0a;
+    --danger-soft:  #2c0e0e;
+
+    --shadow-sm:    0 1px 2px 0 rgba(0, 0, 0, 0.4);
+    --shadow:       0 8px 24px -8px rgba(0, 0, 0, 0.55), 0 2px 6px -2px rgba(0, 0, 0, 0.4);
+    --shadow-lg:    0 30px 60px -20px rgba(0, 0, 0, 0.7);
+    --shadow-brand: 0 10px 30px -8px rgba(79, 70, 229, 0.55);
+  }
+
+  input, select, textarea { background: #0b1220; color: var(--text); border-color: var(--border) !important; }
+  .mac-manual { color: #fde68a; }
+  .bulk-bar { background: linear-gradient(135deg, #1e1f4d 0%, #161b3a 100%); border-color: #2c2f6a; }
   .attention {
     background: linear-gradient(135deg, #2c1f0a 0%, #3d2a10 100%);
     border-color: #b45309;
@@ -1038,68 +965,71 @@ table.data tbody tr.highlight {
   }
   .attention-head svg { color: #f59e0b; }
   .attention-item { background: rgba(0,0,0,0.3); color: #fde68a; border-color: rgba(245,158,11,0.4); }
-}
 
-/* Sparkline on dashboard cards */
-.stat .stat-text { position: relative; min-width: 0; flex: 1; }
-.stat svg.spark {
-  display: block;
-  margin-top: 4px;
-  color: var(--brand);
-  overflow: visible;
-}
-.stat-icon.success ~ .stat-text svg.spark { color: var(--success); }
-.stat-icon.warning ~ .stat-text svg.spark { color: var(--warning); }
-.stat-icon.danger  ~ .stat-text svg.spark { color: var(--danger); }
-
-/* Mobile: stack the row-actions */
-@media (max-width: 720px) {
-  .row-actions {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 4px;
+  @media print {
+    :root { --bg: #fff; --surface: #fff; --text: #000; --border: #ccc; }
+    body { background: #fff !important; color: #000 !important; }
   }
-  .row-actions form { justify-content: flex-end; }
-  table.data th:last-child, table.data td:last-child { text-align: left; }
+}
 
-  /* Tighter padding on narrow screens */
+/* Responsive */
+@media (max-width: 720px) {
+  .admin-shell { grid-template-columns: 1fr; }
+  .admin-side {
+    position: relative;
+    height: auto;
+    padding: 12px 16px;
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+    overflow-x: auto;
+  }
+  .admin-brand { border-bottom: none; padding: 0; margin: 0 12px 0 0; flex-shrink: 0; }
+  .admin-brand .sub { display: none; }
+  .admin-nav { display: flex; flex-direction: row; gap: 4px; flex: 1; }
+  .admin-nav a { padding: 6px 10px; font-size: 13px; }
+  .admin-nav a span { display: none; }
+  .admin-nav a svg { width: 18px; height: 18px; }
+  .admin-bottom { margin: 0 0 0 auto; padding: 0; border: none; }
+  .admin-bottom a { padding: 6px 10px; }
+  .admin-bottom span { display: none; }
+
   .admin-main { padding: 14px 12px 40px; }
+  .admin-header { gap: 10px; }
+  .admin-header h1 { font-size: 18px; }
+  .admin-header .crumbs { font-size: 11px; }
   .admin-card { padding: 16px 14px; border-radius: 12px; }
   .admin-card h2 { font-size: 15px; }
   .admin-card .desc { font-size: 12px; }
 
-  /* Stat cards: side-by-side 2 cols instead of 4 */
   .stats-row { grid-template-columns: 1fr 1fr; gap: 10px; }
   .stat { padding: 12px 14px; gap: 10px; }
   .stat-icon { width: 34px; height: 34px; }
   .stat-value { font-size: 18px; }
   .stat svg.spark { display: none; }
 
-  /* Tables: smaller font, horizontal scroll */
-  .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .plan-sales-row { grid-template-columns: 70px 1fr 100px; gap: 8px; font-size: 12px; }
+  .ps-amt { font-size: 12px; }
+
+  .table-wrap { -webkit-overflow-scrolling: touch; }
   table.data { font-size: 13px; min-width: 520px; }
-  table.data th, table.data td { padding: 8px 8px; }
+  table.data th, table.data td { padding: 8px; }
   table.data th { font-size: 11px; }
+  table.data th:last-child, table.data td:last-child { text-align: left; }
+
+  .row-actions { flex-direction: column; align-items: stretch; gap: 4px; }
+  .row-actions form { justify-content: flex-end; }
   .row-actions .btn { font-size: 11px; padding: 3px 7px; }
 
-  /* Sidebar collapse to top-bar already in main media block; here only tweaks */
-  .admin-header h1 { font-size: 18px; }
-  .admin-header { gap: 10px; }
-  .admin-header .crumbs { font-size: 11px; }
-
-  /* Forms tighter */
   .form-grid { gap: 8px; }
   .form-grid .field input, .form-grid .field select { font-size: 13px; padding: 7px 9px; }
 
-  /* Bulk bar wraps */
   .bulk-bar { flex-wrap: wrap; padding: 10px; font-size: 12px; }
   .bulk-bar #bulk-days { width: 80px !important; }
 
-  /* Attention items */
   .attention { padding: 10px 12px; }
   .attention-grid { grid-template-columns: 1fr; }
 
-  /* Portal modal full-width on small screens already handled by max-width */
   .modal-card { max-width: 92vw; padding: 22px 16px 16px; }
 }
 

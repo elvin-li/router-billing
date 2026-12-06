@@ -11,7 +11,7 @@
       display: inline-flex; align-items: center; gap: 4px;
       padding: 6px 12px; border: 1px solid var(--border); border-radius: 8px;
       cursor: pointer; font-size: 14px; background: var(--surface);
-      transition: all 0.12s;
+      transition: background-color 0.12s, border-color 0.12s;
     }
     .day-row input { margin: 0; accent-color: var(--brand); }
     .day-row input:checked + span { color: var(--brand); font-weight: 600; }
@@ -32,7 +32,7 @@
         <h1>时段限制</h1>
         <div class="crumbs">MAC <code>{{.MAC.Mac}}</code>{{if .MAC.Label}} · {{.MAC.Label}}{{end}} · 设置后每分钟自动开关</div>
       </div>
-      <a href="/admin/macs" class="btn ghost small" style="width:auto;">← 返回</a>
+      <a href="/admin/macs" class="btn ghost small">← 返回</a>
     </div>
 
     {{template "flash" .}}

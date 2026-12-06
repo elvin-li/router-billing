@@ -51,7 +51,7 @@ func TestVoucherExportFilterByStatus(t *testing.T) {
 	}
 }
 
-// No status param → all 4 rows present (preserves the legacy semantics).
+// Omitting status returns all rows across statuses.
 func TestVoucherExportNoStatusFilterReturnsAll(t *testing.T) {
 	app := setupTestApp(t)
 	ctx := context.Background()

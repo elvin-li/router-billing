@@ -20,20 +20,16 @@
   </style>
 </head>
 <body class="portal">
-  <header class="portal-hero" style="max-width:680px;">
-    <div class="logo">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
-      </svg>
-    </div>
+  <header class="portal-hero portal-wide">
+    <div class="logo">{{template "icon-lock"}}</div>
     <div style="flex:1;">
       <h1>备用码</h1>
       <p class="sub">{{.User.Phone}} · 每个码只能使用一次</p>
     </div>
-    <a href="/user/2fa" class="btn outline small no-print" style="width:auto;">完成</a>
+    <a href="/user/2fa" class="btn outline small no-print">完成</a>
   </header>
 
-  <main class="portal-main" style="max-width:680px;">
+  <main style="max-width:680px;">
     <div class="flash" style="background:#fff4d8; color:#7c5500; border-color:#f1c460;">
       <strong>⚠ 这是唯一一次看到这些备用码的机会。</strong>
       请立即截图、打印或抄写保存。关闭页面后将无法再次查看。
@@ -49,8 +45,8 @@
         {{range .Codes}}<code>{{.}}</code>{{end}}
       </div>
       <div class="no-print" style="display:flex; gap:10px; margin-top:14px;">
-        <button class="btn outline small" type="button" onclick="copyCodes()" style="width:auto;">复制所有</button>
-        <button class="btn outline small" type="button" onclick="window.print()" style="width:auto;">打印</button>
+        <button class="btn outline small" type="button" onclick="copyCodes()">复制所有</button>
+        <button class="btn outline small" type="button" onclick="window.print()">打印</button>
         <a class="btn primary" href="/user/2fa" style="width:auto;">我已保存好</a>
       </div>
     </section>
@@ -64,7 +60,6 @@
       navigator.clipboard.writeText(codes).then(() => {
         alert('已复制到剪贴板');
       }).catch(() => {
-        // Fallback for non-https / unsupported browsers
         const ta = document.createElement('textarea');
         ta.value = codes; document.body.appendChild(ta);
         ta.select(); document.execCommand('copy'); ta.remove();

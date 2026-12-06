@@ -1,5 +1,5 @@
 -- router-billing schema
--- Greenfield schema; existing deploys migrate via addColumnIfMissing in migrate.go.
+-- Base schema; incremental column additions run in migrate.go.
 
 CREATE TABLE IF NOT EXISTS users (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash   TEXT NOT NULL,
     suspended       INTEGER NOT NULL DEFAULT 0,
     totp_secret     TEXT NOT NULL DEFAULT '',   -- empty = 2FA off; base32 = enrolled
-    totp_pending    TEXT NOT NULL DEFAULT '',   -- base32 of a yet-to-be-confirmed enrollment
+    totp_pending    TEXT NOT NULL DEFAULT '',   -- base32 of an unconfirmed enrollment
     notify_expiry   INTEGER NOT NULL DEFAULT 1, -- 1 = receive expiry-reminder SMS; 0 = opted out
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -21,13 +21,14 @@ CREATE TABLE IF NOT EXISTS macs (
     expires_at    DATETIME NOT NULL,
     user_id       INTEGER REFERENCES users(id) ON DELETE SET NULL,
     schedule_json TEXT NOT NULL DEFAULT '',      -- optional time-of-day restriction
-    notes         TEXT NOT NULL DEFAULT '',      -- v0.82 free-text support context
+    notes         TEXT NOT NULL DEFAULT '',      -- free-text support notes
     created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE INDEX IF NOT EXISTS idx_macs_expires ON macs(expires_at);
-CREATE INDEX IF NOT EXISTS idx_macs_status  ON macs(status);
-CREATE INDEX IF NOT EXISTS idx_macs_user    ON macs(user_id);
+CREATE INDEX IF NOT EXISTS idx_macs_expires        ON macs(expires_at);
+CREATE INDEX IF NOT EXISTS idx_macs_status         ON macs(status);
+CREATE INDEX IF NOT EXISTS idx_macs_status_expires ON macs(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_macs_user           ON macs(user_id);
 
 CREATE TABLE IF NOT EXISTS orders (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -40,26 +41,29 @@ CREATE TABLE IF NOT EXISTS orders (
     payment_method  TEXT NOT NULL,
     trade_no        TEXT NOT NULL DEFAULT '',
     user_id         INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    last_queried_at DATETIME,                  -- last upstream query (for fallback polling)
+    last_queried_at DATETIME,                  -- last upstream query timestamp
     paid_at         DATETIME,
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE INDEX IF NOT EXISTS idx_orders_mac     ON orders(mac);
-CREATE INDEX IF NOT EXISTS idx_orders_status  ON orders(status);
-CREATE INDEX IF NOT EXISTS idx_orders_created ON orders(created_at);
-CREATE INDEX IF NOT EXISTS idx_orders_user    ON orders(user_id);
+CREATE INDEX IF NOT EXISTS idx_orders_mac            ON orders(mac);
+CREATE INDEX IF NOT EXISTS idx_orders_status         ON orders(status);
+CREATE INDEX IF NOT EXISTS idx_orders_created        ON orders(created_at);
+CREATE INDEX IF NOT EXISTS idx_orders_user           ON orders(user_id);
+CREATE INDEX IF NOT EXISTS idx_orders_status_paid_at ON orders(status, paid_at);
+CREATE INDEX IF NOT EXISTS idx_orders_status_created ON orders(status, created_at);
 
 CREATE TABLE IF NOT EXISTS sessions (
     token       TEXT PRIMARY KEY,
     kind        TEXT NOT NULL DEFAULT 'admin', -- admin | user
     subject     TEXT NOT NULL DEFAULT '',      -- admin username or user phone
-    user_id     INTEGER,                       -- for kind=user
+    user_id     INTEGER,                       -- set when kind='user'
     expires_at  DATETIME NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind);
+CREATE INDEX IF NOT EXISTS idx_sessions_kind    ON sessions(kind);
+CREATE INDEX IF NOT EXISTS idx_sessions_user    ON sessions(kind, user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 
--- Live device tracking — populated by sightings.Tracker.
--- Used by the admin /devices page to suggest unsubscribed MACs.
+-- Live device tracking populated by sightings.Tracker.
 CREATE TABLE IF NOT EXISTS device_sightings (
     mac         TEXT PRIMARY KEY,
     last_ip     TEXT NOT NULL DEFAULT '',
@@ -69,28 +73,26 @@ CREATE TABLE IF NOT EXISTS device_sightings (
 );
 CREATE INDEX IF NOT EXISTS idx_sightings_seen ON device_sightings(last_seen);
 
--- Vouchers (redemption codes) — admin pre-generates batches, sells offline,
--- user types code on portal to add time to their device.
+-- Vouchers (pre-generated redemption codes).
 CREATE TABLE IF NOT EXISTS vouchers (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    code              TEXT NOT NULL UNIQUE,           -- normalized w/o dashes
+    code              TEXT NOT NULL UNIQUE,           -- canonical dash-less code
     days              INTEGER NOT NULL,
-    label             TEXT NOT NULL DEFAULT '',       -- admin reference
+    label             TEXT NOT NULL DEFAULT '',
     batch             TEXT NOT NULL DEFAULT '',
-    expires_at        DATETIME,                       -- voucher itself expires (NULL = never)
+    expires_at        DATETIME,                       -- NULL = never expires
     redeemed_at       DATETIME,
-    redeemed_by_mac   TEXT,                           -- MAC that consumed it
+    redeemed_by_mac   TEXT,
     redeemed_user_id  INTEGER REFERENCES users(id) ON DELETE SET NULL,
     revoked           INTEGER NOT NULL DEFAULT 0,
     created_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE INDEX IF NOT EXISTS idx_vouchers_batch ON vouchers(batch);
+CREATE INDEX IF NOT EXISTS idx_vouchers_batch    ON vouchers(batch);
 CREATE INDEX IF NOT EXISTS idx_vouchers_redeemed ON vouchers(redeemed_at);
 
--- Daily snapshot for dashboard trend lines. Snapshotted hourly by the server;
--- only the latest row for each YYYY-MM-DD is retained per refresh.
+-- Hourly daily snapshot for dashboard trend lines (one row per UTC YYYY-MM-DD).
 CREATE TABLE IF NOT EXISTS stats_daily (
-    day               TEXT PRIMARY KEY,               -- YYYY-MM-DD UTC
+    day               TEXT PRIMARY KEY,
     mac_total         INTEGER NOT NULL DEFAULT 0,
     mac_active        INTEGER NOT NULL DEFAULT 0,
     users_total       INTEGER NOT NULL DEFAULT 0,
@@ -99,9 +101,7 @@ CREATE TABLE IF NOT EXISTS stats_daily (
     snapshot_at       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
--- Plans (overlay over config). On startup we seed from config if empty;
--- admin can edit/add/remove via /admin/plans. If a config plan is missing
--- from the DB the server falls back to config so deletes are reversible.
+-- Plans overlay over config.yaml; deleting a DB row falls back to config.
 CREATE TABLE IF NOT EXISTS plans (
     plan_key      TEXT PRIMARY KEY,
     label         TEXT NOT NULL,
@@ -112,12 +112,8 @@ CREATE TABLE IF NOT EXISTS plans (
     updated_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
--- TOTP trusted devices — when a user checks "trust this device" at 2FA
--- verify, we issue a 30-day token + row here so future logins from the
--- same browser skip the 2FA challenge. Token is the raw 32-byte random
--- (base64-encoded), stored in the cookie AND as the PK here. DB dump
--- risk is real but bounded: the token alone doesn't grant access without
--- the user's password too (login still validates password first).
+-- TOTP trusted devices: 30-day per-browser token issued after 2FA verification
+-- to skip repeat 2FA challenges (password verification still applies).
 CREATE TABLE IF NOT EXISTS user_trusted_devices (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -130,10 +126,7 @@ CREATE TABLE IF NOT EXISTS user_trusted_devices (
 CREATE INDEX IF NOT EXISTS idx_trusted_user    ON user_trusted_devices(user_id);
 CREATE INDEX IF NOT EXISTS idx_trusted_expires ON user_trusted_devices(expires_at);
 
--- TOTP backup codes — emergency single-use codes for when the user loses
--- their authenticator device. Generated 10 at enrollment + on demand;
--- bcrypt-hashed so a DB dump doesn't leak. Each row marked used_at on
--- consumption; the row is kept (not deleted) for audit but won't verify.
+-- TOTP backup codes: single-use bcrypt-hashed recovery codes; consumed rows retain used_at.
 CREATE TABLE IF NOT EXISTS user_backup_codes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -144,9 +137,7 @@ CREATE TABLE IF NOT EXISTS user_backup_codes (
 CREATE INDEX IF NOT EXISTS idx_backup_user ON user_backup_codes(user_id);
 CREATE INDEX IF NOT EXISTS idx_backup_used ON user_backup_codes(used_at);
 
--- Password-reset codes — issued via SMS from /user/forgot-password. At most
--- one row per user; issuing a new code deletes any prior. Verified by bcrypt
--- compare so a DB dump doesn't leak in-flight codes.
+-- Password-reset codes issued via SMS (at most one active row per user, bcrypt-hashed).
 CREATE TABLE IF NOT EXISTS password_resets (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -158,48 +149,45 @@ CREATE TABLE IF NOT EXISTS password_resets (
 CREATE INDEX IF NOT EXISTS idx_pwreset_user    ON password_resets(user_id);
 CREATE INDEX IF NOT EXISTS idx_pwreset_expires ON password_resets(expires_at);
 
--- Audit log — admin/user actions (best-effort, last 10k rows).
+-- Audit log retained up to security.audit_log_keep rows.
 CREATE TABLE IF NOT EXISTS audit_log (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    actor       TEXT NOT NULL,    -- "admin:foo" / "user:13800138000" / "webhook:wechat"
-    action      TEXT NOT NULL,    -- "grant" / "revoke" / "replace" / "login" / "pay"
-    target      TEXT NOT NULL,    -- usually MAC or order_no
+    actor       TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    target      TEXT NOT NULL,
     detail      TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
+CREATE INDEX IF NOT EXISTS idx_audit_at               ON audit_log(at);
+CREATE INDEX IF NOT EXISTS idx_audit_action_target_at ON audit_log(action, target, at);
 
--- SMS log — every send-through-App.SendSMS records one row regardless of
--- outcome. Persistent (survives restarts) and provider-agnostic, unlike
--- the console provider's in-memory ring buffer. Trimmed by purgeLoop on
--- the same schedule as audit_log.
+-- SMS delivery log: one row per outbound attempt via App.SendSMS, trimmed by purgeLoop.
 CREATE TABLE IF NOT EXISTS sms_log (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     sent_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    provider   TEXT NOT NULL,                  -- "console" / "aliyun" / ...
+    provider   TEXT NOT NULL,
     phone      TEXT NOT NULL,
     message    TEXT NOT NULL,
-    success    INTEGER NOT NULL DEFAULT 0,     -- 1 = sent ok, 0 = failed
+    success    INTEGER NOT NULL DEFAULT 0,
     error_msg  TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_sms_sent_at ON sms_log(sent_at);
-CREATE INDEX IF NOT EXISTS idx_sms_phone   ON sms_log(phone);
+CREATE INDEX IF NOT EXISTS idx_sms_sent_at         ON sms_log(sent_at);
+CREATE INDEX IF NOT EXISTS idx_sms_phone           ON sms_log(phone);
+CREATE INDEX IF NOT EXISTS idx_sms_success_sent_at ON sms_log(success, sent_at);
 
--- Webhook delivery log — one row per attempt (initial + each retry) of
--- the notify.Notifier. Lets operators see "did this event ever reach the
--- downstream?" and the failure pattern (DNS error vs 5xx vs timeout)
--- without scraping stderr. Trimmed by purgeLoop on the same cap as
--- audit_log + sms_log.
+-- Webhook delivery log: one row per initial or retry HTTP attempt by notify.Notifier, trimmed by purgeLoop.
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     sent_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    event_type  TEXT NOT NULL,                 -- "test" / "redeem" / "order_paid" / ...
-    mac         TEXT NOT NULL DEFAULT '',      -- event.MAC if any
-    attempt     INTEGER NOT NULL DEFAULT 0,    -- 0=initial, 1+=retry index
-    status_code INTEGER NOT NULL DEFAULT 0,    -- 0 if no HTTP response (DNS/connect fail)
-    success     INTEGER NOT NULL DEFAULT 0,    -- 1 on 2xx response
+    event_type  TEXT NOT NULL,
+    mac         TEXT NOT NULL DEFAULT '',
+    attempt     INTEGER NOT NULL DEFAULT 0,
+    status_code INTEGER NOT NULL DEFAULT 0,
+    success     INTEGER NOT NULL DEFAULT 0,
     duration_ms INTEGER NOT NULL DEFAULT 0,
     error_msg   TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_webhook_sent_at ON webhook_deliveries(sent_at);
-CREATE INDEX IF NOT EXISTS idx_webhook_success ON webhook_deliveries(success);
+CREATE INDEX IF NOT EXISTS idx_webhook_sent_at         ON webhook_deliveries(sent_at);
+CREATE INDEX IF NOT EXISTS idx_webhook_success         ON webhook_deliveries(success);
+CREATE INDEX IF NOT EXISTS idx_webhook_success_sent_at ON webhook_deliveries(success, sent_at);
+CREATE INDEX IF NOT EXISTS idx_webhook_mac             ON webhook_deliveries(mac);

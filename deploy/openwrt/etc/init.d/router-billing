@@ -1,6 +1,6 @@
 #!/bin/sh /etc/rc.common
-# procd-managed service for router-billing.
-# Logs go to logread; stop via `/etc/init.d/router-billing stop`.
+# procd init script for router-billing.
+# Firewall table persists across service restarts and is purged only on uninstall.
 
 USE_PROCD=1
 START=95
@@ -13,7 +13,7 @@ start_service() {
     [ -x "$PROG" ] || { echo "missing $PROG" >&2; exit 1; }
     [ -f "$CONF" ] || { echo "missing $CONF" >&2; exit 1; }
 
-    # Ensure firewall rules are in place before the daemon starts.
+    # Ensure nftables table and chains exist before starting the daemon.
     [ -x /usr/share/router-billing/firewall-billing.sh ] && \
         /usr/share/router-billing/firewall-billing.sh apply || true
 
@@ -24,15 +24,6 @@ start_service() {
     procd_set_param stderr 1
     procd_set_param file "$CONF"
     procd_close_instance
-}
-
-stop_service() {
-    # Don't tear down firewall on every restart — only on full uninstall.
-    :
-}
-
-service_triggers() {
-    procd_add_reload_trigger "router-billing"
 }
 
 reload_service() {

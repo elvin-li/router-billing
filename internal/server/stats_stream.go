@@ -1,56 +1,39 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"time"
+
+	"router-billing/internal/db"
 )
 
-// GET /admin/stats/stream — SSE that pushes the dashboard stats every 5s.
-// Consumed by the JS on /admin/macs to update stat-cards live without reload.
+type statsStreamPayload struct {
+	Total          int                `json:"total"`
+	Active         int                `json:"active"`
+	Expired        int                `json:"expired"`
+	Users          int                `json:"users"`
+	RevenueCents   int                `json:"revenue_cents"`
+	Attention      db.AttentionCounts `json:"attention"`
+	AttentionTotal int                `json:"attention_total"`
+	TS             int64              `json:"ts"`
+}
+
+// handleAdminStatsStream streams live summary stats over SSE every 5 seconds.
 func (a *App) handleAdminStatsStream(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-
-	send := func() {
-		stats, _ := a.DB.Stats(r.Context())
-		att, _ := a.DB.Attention(r.Context())
-		buf, _ := json.Marshal(map[string]any{
-			"total":           stats.Total,
-			"active":          stats.Active,
-			"expired":         stats.Expired,
-			"users":           stats.Users,
-			"revenue_cents":   stats.RevenueCents,
-			"attention":       att,
-			"attention_total": att.Total(),
-			"ts":              time.Now().Unix(),
+	serveSSE(w, r, "stats", 5*time.Second, func(ctx context.Context) ([]byte, error) {
+		stats, _ := a.DB.Stats(ctx)
+		att, _ := a.DB.Attention(ctx)
+		return json.Marshal(statsStreamPayload{
+			Total:          stats.Total,
+			Active:         stats.Active,
+			Expired:        stats.Expired,
+			Users:          stats.Users,
+			RevenueCents:   stats.RevenueCents,
+			Attention:      att,
+			AttentionTotal: att.Total(),
+			TS:             time.Now().Unix(),
 		})
-		fmt.Fprintf(w, "event: stats\ndata: %s\n\n", buf)
-		flusher.Flush()
-	}
-
-	send()
-	t := time.NewTicker(5 * time.Second)
-	defer t.Stop()
-	hb := time.NewTicker(25 * time.Second)
-	defer hb.Stop()
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-t.C:
-			send()
-		case <-hb.C:
-			fmt.Fprintf(w, ": heartbeat\n\n")
-			flusher.Flush()
-		}
-	}
+	})
 }

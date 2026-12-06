@@ -1,0 +1,9 @@
+#!/bin/sh /etc/rc.common
+# Boot auto-dial trigger for LE270 USB modem.
+
+START=95
+
+start() {
+	logger -t le270 "Boot init: starting LE270 USB modem auto-dial"
+	(sleep 5 && /usr/sbin/le270-dial.sh) &
+}

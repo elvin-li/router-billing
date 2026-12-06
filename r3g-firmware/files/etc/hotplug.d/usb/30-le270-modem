@@ -1,0 +1,7 @@
+#!/bin/sh
+# Trigger LE270 auto-dial when a USB device is attached.
+
+if [ "$ACTION" = "add" ] && [ "$DEVTYPE" = "usb_device" ]; then
+	logger -t le270 "USB device added (PRODUCT=$PRODUCT), scheduling auto-dial"
+	(sleep 3 && /usr/sbin/le270-dial.sh) &
+fi

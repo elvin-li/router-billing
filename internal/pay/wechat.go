@@ -11,21 +11,18 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
 
-// WeChat implements the v3 Native (扫码) flow.
-//
-// Reference: https://pay.weixin.qq.com/wiki/doc/apiv3/apis/chapter3_4_1.shtml
+// WeChat implements the WeChat Pay v3 Native QR payment flow.
 type WeChat struct {
 	MchID     string
 	AppID     string
@@ -36,9 +33,10 @@ type WeChat struct {
 
 	HTTPClient *http.Client
 
-	// platformCerts is the auto-fetched, AES-GCM-decrypted set of WeChat
-	// platform certificates used to verify notify-webhook signatures.
-	// Refreshed lazily; cached in memory only.
+	aead cipher.AEAD
+
+	// platformCerts caches AES-GCM-decrypted WeChat platform certificates
+	// used to verify notify-webhook signatures.
 	certMu        sync.Mutex
 	platformCerts map[string]*x509.Certificate
 	certsFetched  time.Time
@@ -51,14 +49,20 @@ func NewWeChat(mchID, appID, apiV3Key, serialNo, privKeyPath, notifyURL string) 
 	if err != nil {
 		return nil, fmt.Errorf("wechat: load private key: %w", err)
 	}
+	keyBytes := []byte(apiV3Key)
+	var aead cipher.AEAD
+	if block, err := aes.NewCipher(keyBytes); err == nil {
+		aead, _ = cipher.NewGCM(block)
+	}
 	return &WeChat{
 		MchID:      mchID,
 		AppID:      appID,
-		APIv3Key:   []byte(apiV3Key),
+		APIv3Key:   keyBytes,
 		SerialNo:   serialNo,
 		PrivKey:    pk,
 		NotifyURL:  notifyURL,
 		HTTPClient: &http.Client{Timeout: 15 * time.Second},
+		aead:       aead,
 	}, nil
 }
 
@@ -72,48 +76,33 @@ type wxNativeReq struct {
 }
 
 type wxNativeAmt struct {
-	Total    int    `json:"total"`    // 分
+	Total    int    `json:"total"`    // cents (分)
 	Currency string `json:"currency"` // CNY
 }
 
 type wxNativeResp struct {
 	CodeURL string `json:"code_url"`
-	Code    string `json:"code,omitempty"`
-	Message string `json:"message,omitempty"`
 }
 
 // Precreate calls /v3/pay/transactions/native and returns the QR code URI.
 func (w *WeChat) Precreate(ctx context.Context, outTradeNo, desc string, totalCents int) (*PrecreateResult, error) {
-	body := wxNativeReq{
+	buf, err := json.Marshal(wxNativeReq{
 		AppID:       w.AppID,
 		MchID:       w.MchID,
 		Description: desc,
 		OutTradeNo:  outTradeNo,
 		NotifyURL:   w.NotifyURL,
 		Amount:      wxNativeAmt{Total: totalCents, Currency: "CNY"},
-	}
-	buf, _ := json.Marshal(body)
-	const path = "/v3/pay/transactions/native"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, wxPayBase+path, bytes.NewReader(buf))
+	})
 	if err != nil {
 		return nil, err
 	}
-	auth, err := w.authHeader("POST", path, buf)
+	status, respBody, err := w.doSigned(ctx, http.MethodPost, "/v3/pay/transactions/native", buf, 64<<10)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", auth)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := w.HTTPClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("wechat precreate: http %d: %s", resp.StatusCode, string(respBody))
+	if status/100 != 2 {
+		return nil, fmt.Errorf("wechat precreate: http %d: %s", status, string(respBody))
 	}
 	var nr wxNativeResp
 	if err := json.Unmarshal(respBody, &nr); err != nil {
@@ -122,42 +111,23 @@ func (w *WeChat) Precreate(ctx context.Context, outTradeNo, desc string, totalCe
 	if nr.CodeURL == "" {
 		return nil, fmt.Errorf("wechat precreate: empty code_url: %s", string(respBody))
 	}
-	return &PrecreateResult{OrderNo: outTradeNo, QRCode: nr.CodeURL}, nil
+	return &PrecreateResult{QRCode: nr.CodeURL}, nil
 }
 
-// Query polls /v3/pay/transactions/out-trade-no/{out_trade_no} to learn an
-// order's true state. Use this when you don't have an HTTPS notify_url —
-// from the client's QR-polling, kick this off and consider the order paid
-// when the API replies SUCCESS. Outbound HTTPS only; no inbound required.
+// Query polls /v3/pay/transactions/out-trade-no/{out_trade_no} and reports whether the order is paid.
 func (w *WeChat) Query(ctx context.Context, outTradeNo string) (*PaidNotice, bool, error) {
 	path := "/v3/pay/transactions/out-trade-no/" + outTradeNo + "?mchid=" + w.MchID
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wxPayBase+path, nil)
+	status, body, err := w.doSigned(ctx, http.MethodGet, path, nil, 64<<10)
 	if err != nil {
 		return nil, false, err
 	}
-	auth, err := w.authHeader("GET", path, nil)
-	if err != nil {
-		return nil, false, err
-	}
-	req.Header.Set("Authorization", auth)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := w.HTTPClient.Do(req)
-	if err != nil {
-		return nil, false, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode == 404 {
-		// Order exists locally but WeChat doesn't know it yet (user hasn't scanned).
+	if status == http.StatusNotFound {
 		return nil, false, nil
 	}
-	if resp.StatusCode/100 != 2 {
-		return nil, false, fmt.Errorf("wechat query: http %d: %s", resp.StatusCode, string(body))
+	if status/100 != 2 {
+		return nil, false, fmt.Errorf("wechat query: http %d: %s", status, string(body))
 	}
 	var q struct {
-		MchID         string `json:"mchid"`
-		AppID         string `json:"appid"`
 		OutTradeNo    string `json:"out_trade_no"`
 		TransactionID string `json:"transaction_id"`
 		TradeState    string `json:"trade_state"`
@@ -175,13 +145,57 @@ func (w *WeChat) Query(ctx context.Context, outTradeNo string) (*PaidNotice, boo
 	}, true, nil
 }
 
+func (w *WeChat) doSigned(ctx context.Context, method, path string, reqBody []byte, maxBytes int64) (int, []byte, error) {
+	var reader io.Reader
+	if reqBody != nil {
+		reader = bytes.NewReader(reqBody)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, wxPayBase+path, reader)
+	if err != nil {
+		return 0, nil, err
+	}
+	auth, err := w.authHeader(method, path, reqBody)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Authorization", auth)
+	req.Header.Set("Accept", "application/json")
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := w.HTTPClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := readLimitedBody(resp.Body, maxBytes)
+	if err != nil {
+		return 0, nil, err
+	}
+	return resp.StatusCode, body, nil
+}
+
 // authHeader builds the WECHATPAY2-SHA256-RSA2048 Authorization header.
 func (w *WeChat) authHeader(method, path string, body []byte) (string, error) {
 	nonce := randomHex(16)
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	src := strings.Join([]string{method, path, ts, nonce, string(body)}, "\n") + "\n"
-	h := sha256.Sum256([]byte(src))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, w.PrivKey, crypto.SHA256, h[:])
+	h := sha256.New()
+	var nl = [1]byte{'\n'}
+	_, _ = io.WriteString(h, method)
+	_, _ = h.Write(nl[:])
+	_, _ = io.WriteString(h, path)
+	_, _ = h.Write(nl[:])
+	_, _ = io.WriteString(h, ts)
+	_, _ = h.Write(nl[:])
+	_, _ = io.WriteString(h, nonce)
+	_, _ = h.Write(nl[:])
+	if len(body) > 0 {
+		_, _ = h.Write(body)
+	}
+	_, _ = h.Write(nl[:])
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	sig, err := rsa.SignPKCS1v15(rand.Reader, w.PrivKey, crypto.SHA256, sum[:])
 	if err != nil {
 		return "", err
 	}
@@ -194,7 +208,6 @@ func (w *WeChat) authHeader(method, path string, body []byte) (string, error) {
 
 type wxNotifyEnvelope struct {
 	ID           string `json:"id"`
-	CreateTime   string `json:"create_time"`
 	EventType    string `json:"event_type"`
 	ResourceType string `json:"resource_type"`
 	Resource     struct {
@@ -203,7 +216,6 @@ type wxNotifyEnvelope struct {
 		AssociatedData string `json:"associated_data"`
 		Nonce          string `json:"nonce"`
 	} `json:"resource"`
-	Summary string `json:"summary"`
 }
 
 type wxNotifyResource struct {
@@ -212,23 +224,11 @@ type wxNotifyResource struct {
 	OutTradeNo    string `json:"out_trade_no"`
 	TransactionID string `json:"transaction_id"`
 	TradeState    string `json:"trade_state"`
-	TradeType     string `json:"trade_type"`
-	SuccessTime   string `json:"success_time"`
-	Amount        struct {
-		Total int `json:"total"`
-	} `json:"amount"`
 }
 
-// VerifyNotifyHeaders checks the Wechatpay-Signature header against the
-// platform cert identified by Wechatpay-Serial. Returns nil on success.
-//
-// This is defense-in-depth on top of the AES-GCM authentication of the body:
-// AES-GCM proves the body wasn't tampered with by anyone lacking our APIv3
-// key, but the platform signature proves the request actually came from
-// WeChat (and not, e.g., a previously-compromised APIv3 key that's been
-// rotated). Both checks are run in handleNotifyWeChat for production safety.
-//
-// If the cache is empty, fetches /v3/certificates lazily.
+// VerifyNotifyHeaders verifies the Wechatpay-Signature header and 5-minute
+// replay window against the platform certificate for Wechatpay-Serial,
+// fetching /v3/certificates lazily when needed.
 func (w *WeChat) VerifyNotifyHeaders(ctx context.Context, headers http.Header, body []byte) error {
 	serial := headers.Get("Wechatpay-Serial")
 	sigB64 := headers.Get("Wechatpay-Signature")
@@ -237,7 +237,6 @@ func (w *WeChat) VerifyNotifyHeaders(ctx context.Context, headers http.Header, b
 	if serial == "" || sigB64 == "" || ts == "" || nonce == "" {
 		return fmt.Errorf("%w: missing Wechatpay-* headers", ErrBadSignature)
 	}
-	// Replay window: timestamp must be within 5 minutes.
 	tsInt, err := strconv.ParseInt(ts, 10, 64)
 	if err != nil {
 		return fmt.Errorf("%w: bad timestamp", ErrBadSignature)
@@ -253,21 +252,29 @@ func (w *WeChat) VerifyNotifyHeaders(ctx context.Context, headers http.Header, b
 	if err != nil {
 		return fmt.Errorf("%w: signature base64", ErrBadSignature)
 	}
-	src := ts + "\n" + nonce + "\n" + string(body) + "\n"
-	hash := sha256.Sum256([]byte(src))
+	h := sha256.New()
+	var nl = [1]byte{'\n'}
+	_, _ = io.WriteString(h, ts)
+	_, _ = h.Write(nl[:])
+	_, _ = io.WriteString(h, nonce)
+	_, _ = h.Write(nl[:])
+	_, _ = h.Write(body)
+	_, _ = h.Write(nl[:])
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+
 	rsaPub, ok := cert.PublicKey.(*rsa.PublicKey)
 	if !ok {
 		return fmt.Errorf("%w: cert not RSA", ErrBadSignature)
 	}
-	if err := rsa.VerifyPKCS1v15(rsaPub, crypto.SHA256, hash[:], sig); err != nil {
+	if err := rsa.VerifyPKCS1v15(rsaPub, crypto.SHA256, sum[:], sig); err != nil {
 		return fmt.Errorf("%w: %v", ErrBadSignature, err)
 	}
 	return nil
 }
 
-// platformCert returns the cached cert for serial, fetching the certificate
-// list from /v3/certificates if cache is empty or the serial isn't known.
-// Refetches at most every 6h (WeChat rotates certs every ~12 months).
+// platformCert returns the cached cert for serial, refreshing from /v3/certificates
+// when missing or older than 6 hours.
 func (w *WeChat) platformCert(ctx context.Context, serial string) (*x509.Certificate, error) {
 	w.certMu.Lock()
 	c, ok := w.platformCerts[serial]
@@ -277,8 +284,6 @@ func (w *WeChat) platformCert(ctx context.Context, serial string) (*x509.Certifi
 		return c, nil
 	}
 	if err := w.refreshPlatformCerts(ctx); err != nil {
-		// If we have a stale-but-present cert, fall back rather than failing
-		// entirely (so a temporary WeChat outage doesn't break webhook).
 		if ok {
 			return c, nil
 		}
@@ -294,32 +299,16 @@ func (w *WeChat) platformCert(ctx context.Context, serial string) (*x509.Certifi
 }
 
 func (w *WeChat) refreshPlatformCerts(ctx context.Context) error {
-	const path = "/v3/certificates"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wxPayBase+path, nil)
-	if err != nil {
-		return err
-	}
-	auth, err := w.authHeader("GET", path, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", auth)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := w.HTTPClient.Do(req)
+	status, body, err := w.doSigned(ctx, http.MethodGet, "/v3/certificates", nil, 1<<20)
 	if err != nil {
 		return fmt.Errorf("fetch certs: %w", err)
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("fetch certs: http %d: %s", resp.StatusCode, string(body))
+	if status/100 != 2 {
+		return fmt.Errorf("fetch certs: http %d: %s", status, string(body))
 	}
 	var doc struct {
 		Data []struct {
 			SerialNo           string `json:"serial_no"`
-			EffectiveTime      string `json:"effective_time"`
-			ExpireTime         string `json:"expire_time"`
 			EncryptCertificate struct {
 				Algorithm      string `json:"algorithm"`
 				Nonce          string `json:"nonce"`
@@ -331,25 +320,14 @@ func (w *WeChat) refreshPlatformCerts(ctx context.Context) error {
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return fmt.Errorf("parse certs: %w", err)
 	}
-	out := map[string]*x509.Certificate{}
-	block, err := aes.NewCipher(w.APIv3Key)
+	aead, err := w.cipherAEAD()
 	if err != nil {
 		return err
 	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return err
-	}
+	out := make(map[string]*x509.Certificate, len(doc.Data))
 	for _, d := range doc.Data {
-		if d.EncryptCertificate.Algorithm != "AEAD_AES_256_GCM" {
-			continue
-		}
-		ct, err := base64.StdEncoding.DecodeString(d.EncryptCertificate.Ciphertext)
-		if err != nil {
-			continue
-		}
-		plain, err := aead.Open(nil, []byte(d.EncryptCertificate.Nonce), ct,
-			[]byte(d.EncryptCertificate.AssociatedData))
+		ec := d.EncryptCertificate
+		plain, err := decryptGCMWith(aead, ec.Algorithm, ec.Nonce, ec.AssociatedData, ec.Ciphertext)
 		if err != nil {
 			continue
 		}
@@ -373,32 +351,19 @@ func (w *WeChat) refreshPlatformCerts(ctx context.Context) error {
 	return nil
 }
 
-// DecodeNotify parses the v3 notification body and returns the inner resource.
-// AES-GCM authentication proves the body wasn't forged without our APIv3 key.
-// Callers should ALSO call VerifyNotifyHeaders for full safety.
+// DecodeNotify decrypts and validates a WeChat v3 payment notification body.
 func (w *WeChat) DecodeNotify(body []byte) (*PaidNotice, error) {
 	var env wxNotifyEnvelope
 	if err := json.Unmarshal(body, &env); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidPayload, err)
 	}
-	if env.Resource.Algorithm != "AEAD_AES_256_GCM" {
-		return nil, fmt.Errorf("%w: unsupported algo %q", ErrInvalidPayload, env.Resource.Algorithm)
-	}
-	ct, err := base64.StdEncoding.DecodeString(env.Resource.Ciphertext)
-	if err != nil {
-		return nil, fmt.Errorf("%w: ciphertext base64: %v", ErrInvalidPayload, err)
-	}
-	block, err := aes.NewCipher(w.APIv3Key)
+	aead, err := w.cipherAEAD()
 	if err != nil {
 		return nil, err
 	}
-	aead, err := cipher.NewGCM(block)
+	plain, err := decryptGCMWith(aead, env.Resource.Algorithm, env.Resource.Nonce, env.Resource.AssociatedData, env.Resource.Ciphertext)
 	if err != nil {
 		return nil, err
-	}
-	plain, err := aead.Open(nil, []byte(env.Resource.Nonce), ct, []byte(env.Resource.AssociatedData))
-	if err != nil {
-		return nil, fmt.Errorf("%w: aes-gcm open: %v", ErrBadSignature, err)
 	}
 	var res wxNotifyResource
 	if err := json.Unmarshal(plain, &res); err != nil {
@@ -417,39 +382,34 @@ func (w *WeChat) DecodeNotify(body []byte) (*PaidNotice, error) {
 	}, nil
 }
 
-// ---- helpers ----
+func (w *WeChat) cipherAEAD() (cipher.AEAD, error) {
+	if w.aead != nil {
+		return w.aead, nil
+	}
+	block, err := aes.NewCipher(w.APIv3Key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
 
-func loadRSAPrivateKey(path string) (*rsa.PrivateKey, error) {
-	pemBytes, err := os.ReadFile(path)
+func decryptGCMWith(aead cipher.AEAD, algo, nonce, assoc, ciphertextB64 string) ([]byte, error) {
+	if algo != "AEAD_AES_256_GCM" {
+		return nil, fmt.Errorf("%w: unsupported algo %q", ErrInvalidPayload, algo)
+	}
+	ct, err := base64.StdEncoding.DecodeString(ciphertextB64)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: ciphertext base64: %v", ErrInvalidPayload, err)
 	}
-	block, _ := pem.Decode(pemBytes)
-	if block == nil {
-		return nil, fmt.Errorf("no PEM block in %s", path)
-	}
-	if k, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
-		return k, nil
-	}
-	k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	plain, err := aead.Open(nil, []byte(nonce), ct, []byte(assoc))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: aes-gcm open: %v", ErrBadSignature, err)
 	}
-	rsaKey, ok := k.(*rsa.PrivateKey)
-	if !ok {
-		return nil, fmt.Errorf("%s is not RSA", path)
-	}
-	return rsaKey, nil
+	return plain, nil
 }
 
 func randomHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
-	const hex = "0123456789abcdef"
-	out := make([]byte, n*2)
-	for i, x := range b {
-		out[i*2] = hex[x>>4]
-		out[i*2+1] = hex[x&0xf]
-	}
-	return string(out)
+	return hex.EncodeToString(b)
 }

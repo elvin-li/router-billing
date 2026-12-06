@@ -1,19 +1,14 @@
 package server
 
 import (
-	"bytes"
-	"image/png"
 	"net/http"
-	"strings"
+	"strconv"
+	"time"
 
 	"router-billing/internal/voucher"
-
-	"rsc.io/qr"
 )
 
-// GET /admin/vouchers/print?batch=...
-// Renders printable cards (8 per A4). Each card has the 4-4-4 code + a QR
-// that opens /redeem?code=... on the router's portal IP.
+// handleAdminVouchersPrint renders printable A4 voucher cards (8 per sheet) for usable codes.
 func (a *App) handleAdminVouchersPrint(w http.ResponseWriter, r *http.Request) {
 	batch := r.URL.Query().Get("batch")
 	list, err := a.DB.ListVouchers(r.Context(), batch, 1000)
@@ -21,17 +16,17 @@ func (a *App) handleAdminVouchersPrint(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "db", http.StatusInternalServerError)
 		return
 	}
-	// Only print usable ones (not redeemed/revoked/expired).
-	var usable []map[string]string
+	usable := make([]map[string]string, 0, len(list))
 	portal := a.Cfg.PortalBase()
+	now := time.Now().UTC()
 	for _, v := range list {
-		if v.Revoked || v.RedeemedAt != nil {
+		if voucherStatus(v, now) != "unused" {
 			continue
 		}
 		usable = append(usable, map[string]string{
 			"Code":   v.Code,
 			"Pretty": voucher.Pretty(v.Code),
-			"Days":   itoa(v.Days),
+			"Days":   strconv.Itoa(v.Days),
 			"Batch":  v.Batch,
 			"QRPath": "/admin/vouchers/print/qr?code=" + v.Code,
 		})
@@ -44,44 +39,12 @@ func (a *App) handleAdminVouchersPrint(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GET /admin/vouchers/print/qr?code=XXXXX → PNG of a QR pointing at /redeem
+// handleAdminVouchersPrintQR returns a QR PNG pointing at /redeem?code=...
 func (a *App) handleAdminVouchersPrintQR(w http.ResponseWriter, r *http.Request) {
 	code := voucher.Canon(r.URL.Query().Get("code"))
 	if code == "" {
 		http.Error(w, "missing code", http.StatusBadRequest)
 		return
 	}
-	payload := a.Cfg.PortalBase() + "/redeem?code=" + code
-	c, err := qr.Encode(payload, qr.M)
-	if err != nil {
-		http.Error(w, "qr: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, c.Image()); err != nil {
-		http.Error(w, "png: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("Cache-Control", "public, max-age=3600")
-	_, _ = w.Write(buf.Bytes())
-}
-
-func itoa(n int) string {
-	// tiny shim to avoid pulling strconv just for one call inside templates
-	var b strings.Builder
-	if n == 0 {
-		return "0"
-	}
-	if n < 0 {
-		b.WriteByte('-')
-		n = -n
-	}
-	digits := []byte{}
-	for n > 0 {
-		digits = append([]byte{byte('0' + n%10)}, digits...)
-		n /= 10
-	}
-	b.Write(digits)
-	return b.String()
+	writeQRPNG(w, a.Cfg.PortalBase()+"/redeem?code="+code, "public, max-age=3600", "qr: ")
 }

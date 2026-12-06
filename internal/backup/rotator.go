@@ -1,4 +1,4 @@
-// Package backup runs daily SQLite snapshots and prunes old ones.
+// Package backup runs periodic SQLite snapshots and prunes expired copies.
 package backup
 
 import (
@@ -43,8 +43,10 @@ func (r *Rotator) Run(ctx context.Context) {
 	}
 	log.Printf("backup: rotator on (dir=%s retain=%dd interval=%s)", r.Dir, r.RetainDays, r.Interval)
 
-	// Initial backup so a freshly-installed router has at least one snapshot.
 	r.once(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 
 	t := time.NewTicker(r.Interval)
 	defer t.Stop()
@@ -86,24 +88,24 @@ func (r *Rotator) prune() {
 		if e.IsDir() {
 			continue
 		}
-		if !strings.HasPrefix(e.Name(), "billing-") || !strings.HasSuffix(e.Name(), ".db") {
+		name := e.Name()
+		if !strings.HasPrefix(name, "billing-") || !strings.HasSuffix(name, ".db") {
 			continue
 		}
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
-		items = append(items, item{filepath.Join(r.Dir, e.Name()), info.ModTime()})
+		items = append(items, item{filepath.Join(r.Dir, name), info.ModTime()})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].mod.Before(items[j].mod) })
-	// Always keep the latest N≥1, even if older than cutoff.
+	// Always retain at least min(keep, len(items)) snapshots regardless of cutoff.
 	keep := r.RetainDays
 	if keep < 1 {
 		keep = 1
 	}
 	for i, it := range items {
-		drop := it.mod.Before(cutoff) && len(items)-i > keep
-		if drop {
+		if it.mod.Before(cutoff) && len(items)-i > keep {
 			if err := os.Remove(it.path); err != nil {
 				log.Printf("backup: prune %s: %v", it.path, err)
 			} else {
@@ -124,13 +126,26 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmp)
+		}
+	}()
 	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(tmp)
+		_ = out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
 		return err
 	}
 	if err := out.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }

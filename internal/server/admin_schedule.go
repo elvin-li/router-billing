@@ -10,11 +10,7 @@ import (
 	"router-billing/internal/models"
 )
 
-func backgroundCtx() context.Context { return context.Background() }
-func timeNow() time.Time             { return time.Now() }
-
-// GET  /admin/macs/schedule?mac=AA:BB:..  → editor form
-// POST /admin/macs/schedule {mac, days=1&days=2&..., start_hr, start_min, end_hr, end_min, clear}
+// handleAdminMACSchedule serves GET/POST /admin/macs/schedule for per-MAC time-of-day access windows.
 func (a *App) handleAdminMACSchedule(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		a.handleAdminMACScheduleSave(w, r)
@@ -52,16 +48,14 @@ func (a *App) handleAdminMACScheduleSave(w http.ResponseWriter, r *http.Request)
 		if err := a.DB.SetMACSchedule(r.Context(), mac, ""); err != nil {
 			log.Printf("clear schedule %s: %v", mac, err)
 		}
-		// Re-add to firewall (no restriction → should be in)
-		_ = a.MACSvc.FW.Add(r.Context(), mac)
+		a.MACSvc.ApplySchedule(r.Context(), mac, models.MacSchedule{}, time.Now())
 		a.DB.Audit(r.Context(), "admin", "schedule_clear", mac, "")
 		http.Redirect(w, r, "/admin/macs?ok=1", http.StatusSeeOther)
 		return
 	}
-	var days []int
+	days := make([]int, 0, len(r.PostForm["days"]))
 	for _, v := range r.PostForm["days"] {
-		d, err := strconv.Atoi(v)
-		if err == nil && d >= 1 && d <= 7 {
+		if d, err := strconv.Atoi(v); err == nil && d >= 1 && d <= 7 {
 			days = append(days, d)
 		}
 	}
@@ -82,17 +76,6 @@ func (a *App) handleAdminMACScheduleSave(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	a.DB.Audit(r.Context(), "admin", "schedule_set", mac, sched.String())
-	// Apply immediately so admin sees the effect without waiting for the
-	// minute-tick goroutine.
-	go a.applyOneSchedule(mac, sched)
+	go a.MACSvc.ApplySchedule(context.Background(), mac, sched, time.Now())
 	http.Redirect(w, r, "/admin/macs?ok=1", http.StatusSeeOther)
-}
-
-func (a *App) applyOneSchedule(mac string, sched models.MacSchedule) {
-	ctx := backgroundCtx()
-	if sched.Active(timeNow()) {
-		_ = a.MACSvc.FW.Add(ctx, mac)
-	} else {
-		_ = a.MACSvc.FW.Remove(ctx, mac)
-	}
 }

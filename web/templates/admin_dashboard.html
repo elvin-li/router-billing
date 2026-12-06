@@ -13,7 +13,7 @@
       margin: 14px 0 18px;
     }
     .dash-tile {
-      background: var(--card);
+      background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
       padding: 14px 16px;
@@ -34,7 +34,7 @@
       color: var(--text-soft);
       margin-top: 4px;
     }
-    .dash-tile.accent .value { color: var(--accent, #4f46e5); }
+    .dash-tile.accent .value { color: var(--brand); }
     .quick-links {
       display: flex;
       gap: 8px;
@@ -57,7 +57,7 @@
     {{if .Attention.Total}}
     <div class="attention">
       <div class="attention-head">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        {{template "icon-alert"}}
         <span>需要关注 <strong>{{.Attention.Total}}</strong> 项</span>
       </div>
       <div class="attention-grid">
@@ -72,7 +72,7 @@
     {{if or .Attention.SMSFailures24h .Attention.WebhookFailures24h}}
     <div class="attention" style="background:#fef3f2; border-left-color:#dc2626;">
       <div class="attention-head">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
+        {{template "icon-ban"}}
         <span>过去 24 小时投递失败</span>
       </div>
       <div class="attention-grid">
@@ -153,7 +153,7 @@
 
     {{if .PlanSales}}
     <section class="admin-card">
-      <h2 style="margin-top:0;">最近 30 天按套餐</h2>
+      <h2>最近 30 天按套餐</h2>
       <div class="table-wrap">
         <table class="data">
           <thead><tr><th>套餐</th><th>笔数</th><th>营收</th></tr></thead>
@@ -172,7 +172,7 @@
     {{end}}
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">最近活动</h2>
+      <h2>最近活动</h2>
       <div class="table-wrap">
         <table class="data">
           <thead><tr><th>时间</th><th>谁</th><th>动作</th><th>目标</th></tr></thead>
@@ -196,7 +196,7 @@
     </section>
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">快捷操作</h2>
+      <h2>快捷操作</h2>
       <div class="quick-links">
         <a href="/admin/macs" class="btn outline" style="width:auto;">添加 / 续费 MAC</a>
         <a href="/admin/vouchers" class="btn outline" style="width:auto;">生成充值码</a>

@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"router-billing/internal/pay"
 	"router-billing/internal/service"
 	"router-billing/internal/sms"
+	"router-billing/internal/voucher"
 )
 
 type App struct {
@@ -42,21 +44,20 @@ type App struct {
 	redeemLimiter     *rateLimiter // voucher redemption, keyed by IP
 	payCreateLimiter  *rateLimiter // payment intent creation, keyed by IP
 
-	// Forgot-password (SMS) — separate counters from login so a hostile actor
-	// can't burn the legitimate user's login budget by spamming reset requests.
-	pwResetIssueIPLimit    *rateLimiter // /user/forgot-password POST, keyed by IP
-	pwResetIssuePhoneLimit *rateLimiter // /user/forgot-password POST, keyed by phone
-	pwResetVerifyIPLimit   *rateLimiter // /user/forgot-password/verify, keyed by IP
-	pwResetVerifyPhoneLim  *rateLimiter // /user/forgot-password/verify, keyed by phone
+	// Separate SMS password-reset limiters prevent reset spam from exhausting login budgets.
+	pwResetIssueIPLimit    *rateLimiter
+	pwResetIssuePhoneLimit *rateLimiter
+	pwResetVerifyIPLimit   *rateLimiter
+	pwResetVerifyPhoneLim  *rateLimiter
 
-	// apiTokenLimiter is keyed by token label. Built lazily on first use
-	// of each token (so a config with 50 tokens doesn't allocate 50
-	// limiters that may never see traffic). nil → no limit configured.
+	// Lazily populated per-token rate limiters keyed by token label.
 	apiTokenLimiterMu sync.Mutex
 	apiTokenLimiter   map[string]*rateLimiter
 
+	arpLookup arpCache
+
 	waitMu  sync.Mutex
-	waiters map[string][]chan struct{} // order_no → pending wait channels
+	waiters map[string][]chan struct{} // order_no -> pending wait channels
 }
 
 func NewApp(cfg *config.Config, dbx *db.DB, svc *service.MACService) (*App, error) {
@@ -85,12 +86,7 @@ func NewApp(cfg *config.Config, dbx *db.DB, svc *service.MACService) (*App, erro
 		waiters: map[string][]chan struct{}{},
 	}
 
-	// Wire the v0.49 webhook delivery logger: every Notifier attempt
-	// (initial + each retry) lands a row in webhook_deliveries so
-	// /admin/webhook-log can show the operator what's been happening.
-	// Background context — the request that triggered the notification
-	// may have completed long before the retry, and the row should land
-	// either way.
+	// Persist every Notifier delivery attempt (initial send and retries) to webhook_deliveries.
 	if app.Notifier != nil {
 		app.Notifier.OnDelivery = func(ev notify.Event, attempt, status int, durationMs int64, err error) {
 			errMsg := ""
@@ -382,36 +378,31 @@ func (a *App) Run(ctx context.Context) error {
 	}
 }
 
-// purgeLoop keeps housekeeping tables small and runs SQLite maintenance.
+// purgeLoop runs periodic table retention sweeps, rate-limiter cleanup, and SQLite maintenance.
 func (a *App) purgeLoop(ctx context.Context) {
+	memSweep := time.NewTicker(15 * time.Minute)
+	defer memSweep.Stop()
 	short := time.NewTicker(2 * time.Hour)
 	defer short.Stop()
-	// Weekly: PRAGMA optimize (cheap, recommended in SQLite docs) and VACUUM
-	// (reclaim pages from churn — voucher batches, audit purges, etc.).
 	weekly := time.NewTicker(7 * 24 * time.Hour)
 	defer weekly.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-memSweep.C:
+			a.sweepRateLimiters()
+			now := time.Now().UnixNano()
+			twoFAAttempts.sweep(now)
+			userTwoFAAttempts.sweep(now)
 		case <-short.C:
+			keep := a.Cfg.Security.AuditLogRetention()
 			_ = a.DB.PurgeExpiredSessions(ctx)
-			_ = a.DB.PurgeAuditLog(ctx, a.Cfg.Security.AuditLogRetention())
-			// SMS log gets the same retention cap as audit_log — both are
-			// observability tables that accumulate forever otherwise.
-			_ = a.DB.PurgeSMSLog(ctx, a.Cfg.Security.AuditLogRetention())
-			// Webhook delivery log (v0.49) uses the same retention cap.
-			_ = a.DB.PurgeWebhookDeliveries(ctx, a.Cfg.Security.AuditLogRetention())
-			// These three were added in v0.13 (password reset codes,
-			// trusted devices) but never plumbed into the janitor — so
-			// stale rows accumulated until the user manually
-			// re-triggered the flow. Tidy up here too.
+			_ = a.DB.PurgeAuditLog(ctx, keep)
+			_ = a.DB.PurgeSMSLog(ctx, keep)
+			_ = a.DB.PurgeWebhookDeliveries(ctx, keep)
 			_ = a.DB.PurgeExpiredPasswordResets(ctx)
 			_ = a.DB.PurgeExpiredTrustedDevices(ctx)
-			// v0.60: auto-cancel stale pending orders if enabled. Skip
-			// the audit row when count=0 to avoid the periodic-noop
-			// audit-spam an enabled background sweep would otherwise
-			// generate.
 			if hours := a.Cfg.Security.AutoCancelStaleOrders(); hours > 0 {
 				if n, err := a.DB.CancelStalePendingOrders(ctx, time.Duration(hours)*time.Hour); err == nil && n > 0 {
 					a.DB.Audit(ctx, "system", "orders_cancel_stale", "",
@@ -431,44 +422,51 @@ func (a *App) purgeLoop(ctx context.Context) {
 	}
 }
 
-// auditTargetHref returns the smart drill-down URL for an audit target
-// string, or "" if the target doesn't fit a known shape. v0.92 / v0.95.
-//
-// Shapes:
-//   - MAC (NormalizeMAC accepts it)                    → /admin/macs/detail?mac=...
-//   - "ORD" / "ord" prefix                             → /admin/orders/detail?order_no=...
-//   - 11-digit starts-with-1 (CN mobile)               → /admin/sms-log?phone=...
-//   - pure digits, 1-9 chars (user_id from user_grant) → /admin/users/detail?id=N
-//   - anything else                                     → "" (plain text)
-//
-// Precedence: MAC → order → phone → user_id. A 11-digit string that
-// starts with 1 routes to phone (the more common case in audit detail).
+// sweepRateLimiters evicts expired keys from all in-memory sliding-window limiters.
+func (a *App) sweepRateLimiters() {
+	now := time.Now().UnixNano()
+	for _, rl := range []*rateLimiter{
+		a.loginLimiter,
+		a.loginByPhoneLimit,
+		a.registerLimiter,
+		a.adminLoginLimiter,
+		a.adminLoginByUser,
+		a.redeemLimiter,
+		a.payCreateLimiter,
+		a.pwResetIssueIPLimit,
+		a.pwResetIssuePhoneLimit,
+		a.pwResetVerifyIPLimit,
+		a.pwResetVerifyPhoneLim,
+	} {
+		if rl != nil {
+			rl.sweep(now)
+		}
+	}
+	a.apiTokenLimiterMu.Lock()
+	for _, rl := range a.apiTokenLimiter {
+		rl.sweep(now)
+	}
+	a.apiTokenLimiterMu.Unlock()
+}
+
+// auditTargetHref maps an audit target string to its admin drill-down URL,
+// checking MAC, order prefix ("ORD"/"ord"), 11-digit mobile phone, and numeric user ID in order.
 func auditTargetHref(target string) string {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return ""
 	}
-	// MAC?
 	if mac, ok := models.NormalizeMAC(target); ok {
 		return "/admin/macs/detail?mac=" + mac
 	}
-	// Order number — starts with "ORD" or "ord".
 	if strings.HasPrefix(target, "ORD") || strings.HasPrefix(target, "ord") {
 		return "/admin/orders/detail?order_no=" + target
 	}
-	// All-digit shapes: 11-digit starts-with-1 → phone; 1-9 digits → user_id.
-	allDigits := true
-	for _, c := range target {
-		if c < '0' || c > '9' {
-			allDigits = false
-			break
-		}
-	}
-	if allDigits {
+	if allDigits(target) {
 		if len(target) == 11 && target[0] == '1' {
 			return "/admin/sms-log?phone=" + target
 		}
-		if len(target) >= 1 && len(target) <= 9 {
+		if len(target) <= 9 {
 			return "/admin/users/detail?id=" + target
 		}
 	}
@@ -478,34 +476,25 @@ func auditTargetHref(target string) string {
 func tplFuncs() template.FuncMap {
 	return template.FuncMap{
 		"auditTargetHref": auditTargetHref,
-		"formatYuan": func(cents int) string {
-			return fmt.Sprintf("%d.%02d", cents/100, cents%100)
-		},
-		"minusOne": func(n int) int { return n - 1 },
-		"formatTime": func(t time.Time) string {
-			if t.IsZero() {
-				return ""
-			}
-			return t.Local().Format("2006-01-02 15:04")
-		},
+		"formatYuan":      formatYuan,
+		"minusOne":        func(n int) int { return n - 1 },
+		"formatTime":      formatTime,
 		"formatTimePtr": func(t *time.Time) string {
 			if t == nil {
 				return ""
 			}
-			return t.Local().Format("2006-01-02 15:04")
+			return formatTime(*t)
 		},
 		"daysLeft": func(t time.Time) string {
 			d := time.Until(t)
 			if d <= 0 {
 				return "已过期"
 			}
-			days := int(d.Hours() / 24)
-			if days >= 1 {
-				return fmt.Sprintf("%d 天", days)
+			if days := int(d / (24 * time.Hour)); days >= 1 {
+				return strconv.Itoa(days) + " 天"
 			}
-			hours := int(d.Hours())
-			if hours >= 1 {
-				return fmt.Sprintf("%d 小时", hours)
+			if hours := int(d / time.Hour); hours >= 1 {
+				return strconv.Itoa(hours) + " 小时"
 			}
 			return "< 1 小时"
 		},
@@ -513,13 +502,13 @@ func tplFuncs() template.FuncMap {
 			d := time.Since(t)
 			switch {
 			case d < time.Minute:
-				return fmt.Sprintf("%d 秒前", int(d.Seconds()))
+				return strconv.Itoa(int(d/time.Second)) + " 秒前"
 			case d < time.Hour:
-				return fmt.Sprintf("%d 分钟前", int(d.Minutes()))
+				return strconv.Itoa(int(d/time.Minute)) + " 分钟前"
 			case d < 24*time.Hour:
-				return fmt.Sprintf("%d 小时前", int(d.Hours()))
+				return strconv.Itoa(int(d/time.Hour)) + " 小时前"
 			default:
-				return fmt.Sprintf("%d 天前", int(d.Hours()/24))
+				return strconv.Itoa(int(d/(24*time.Hour))) + " 天前"
 			}
 		},
 		"shortMAC": func(s string) string {
@@ -530,20 +519,7 @@ func tplFuncs() template.FuncMap {
 		},
 		"humanBytes": humanBytes,
 		"sub":        func(a, b int) int { return a - b },
-		"prettyCode": func(s string) string {
-			// 4-4-4 grouping
-			if len(s) <= 4 {
-				return s
-			}
-			out := make([]byte, 0, len(s)+(len(s)/4))
-			for i, c := range s {
-				if i > 0 && i%4 == 0 {
-					out = append(out, '-')
-				}
-				out = append(out, byte(c))
-			}
-			return string(out)
-		},
+		"prettyCode": voucher.Pretty,
 		"deref": func(t *time.Time) time.Time {
 			if t == nil {
 				return time.Time{}
@@ -569,7 +545,7 @@ func tplFuncs() template.FuncMap {
 			if total <= 0 {
 				return 0
 			}
-			return int(float64(n) / float64(total) * 100)
+			return n * 100 / total
 		},
 	}
 }

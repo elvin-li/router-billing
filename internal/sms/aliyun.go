@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha1" //nolint:gosec // Aliyun SMS API mandates HMAC-SHA1 — not our choice.
+	"crypto/sha1" //nolint:gosec // Aliyun Dysmsapi requires HMAC-SHA1.
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -17,17 +17,7 @@ import (
 	"time"
 )
 
-// Aliyun is the Provider implementation for Aliyun (Alibaba Cloud) SMS.
-//
-// API reference: https://help.aliyun.com/document_detail/101414.html
-//
-// Aliyun SMS templates contain placeholders like ${code}. The `message`
-// arg to Send is expected to be JSON-encoded template params, e.g.
-//
-//	{"code": "123456"}
-//
-// SignName + TemplateCode are baked into the adapter so the caller doesn't
-// have to know which template they're hitting (one adapter per use case).
+// Aliyun implements Provider for Alibaba Cloud Dysmsapi (SendSms).
 type Aliyun struct {
 	AccessKeyID     string
 	AccessKeySecret string
@@ -37,15 +27,22 @@ type Aliyun struct {
 	HTTPClient *http.Client
 	Endpoint   string
 
-	// Injectable for testing — defaults to real time.Now / crypto/rand.
 	nowFn   func() time.Time
 	nonceFn func() string
 }
 
 const aliyunEndpoint = "https://dysmsapi.aliyuncs.com"
 
-// NewAliyun returns an Aliyun SMS provider ready to send. Set HTTPClient if
-// you need to override the default 10s timeout.
+var (
+	defaultAliyunHTTPClient = &http.Client{Timeout: 10 * time.Second}
+	aliyunEscaper           = strings.NewReplacer("+", "%20", "*", "%2A", "%7E", "~")
+)
+
+type aliyunCodeParam struct {
+	Code string `json:"code"`
+}
+
+// NewAliyun constructs an Aliyun SMS provider with a 10s HTTP timeout.
 func NewAliyun(accessKeyID, accessKeySecret, signName, templateCode string) *Aliyun {
 	return &Aliyun{
 		AccessKeyID:     accessKeyID,
@@ -61,69 +58,72 @@ func NewAliyun(accessKeyID, accessKeySecret, signName, templateCode string) *Ali
 
 func (a *Aliyun) Name() string { return "aliyun" }
 
-// Send POSTs to dysmsapi.aliyuncs.com with the canonical-params signing.
-// `message` should be JSON-encoded template params; if it's a plain string
-// we wrap it as `{"code": "<string>"}` for the common code-template case.
+// Send posts a signed SendSms request. Plain-text messages are wrapped as `{"code":"..."}`.
 func (a *Aliyun) Send(ctx context.Context, phone, message string) error {
 	if a == nil {
 		return ErrNotConfigured
 	}
-	if a.HTTPClient == nil {
-		a.HTTPClient = &http.Client{Timeout: 10 * time.Second}
+	client := a.HTTPClient
+	if client == nil {
+		client = defaultAliyunHTTPClient
 	}
-	if a.Endpoint == "" {
-		a.Endpoint = aliyunEndpoint
+	endpoint := a.Endpoint
+	if endpoint == "" {
+		endpoint = aliyunEndpoint
 	}
 
-	// Normalise message into JSON template params.
 	tmplParams := message
 	if !looksLikeJSON(message) {
-		b, _ := json.Marshal(map[string]string{"code": message})
+		b, _ := json.Marshal(aliyunCodeParam{Code: message})
 		tmplParams = string(b)
 	}
 
-	now := a.nowFn()
+	var now time.Time
+	if a.nowFn != nil {
+		now = a.nowFn()
+	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	nonce := a.nonceFn()
+	var nonce string
+	if a.nonceFn != nil {
+		nonce = a.nonceFn()
+	}
 	if nonce == "" {
 		nonce = defaultNonce()
 	}
 
-	params := map[string]string{
-		// Common
-		"AccessKeyId":      a.AccessKeyID,
-		"SignatureMethod":  "HMAC-SHA1",
-		"SignatureVersion": "1.0",
-		"SignatureNonce":   nonce,
-		"Timestamp":        now.UTC().Format("2006-01-02T15:04:05Z"),
-		"Format":           "JSON",
-		"Version":          "2017-05-25",
-		// Business
-		"Action":        "SendSms",
-		"PhoneNumbers":  phone,
-		"SignName":      a.SignName,
-		"TemplateCode":  a.TemplateCode,
-		"TemplateParam": tmplParams,
+	form := url.Values{
+		"AccessKeyId":      {a.AccessKeyID},
+		"SignatureMethod":  {"HMAC-SHA1"},
+		"SignatureVersion": {"1.0"},
+		"SignatureNonce":   {nonce},
+		"Timestamp":        {now.UTC().Format("2006-01-02T15:04:05Z")},
+		"Format":           {"JSON"},
+		"Version":          {"2017-05-25"},
+		"Action":           {"SendSms"},
+		"PhoneNumbers":     {phone},
+		"SignName":         {a.SignName},
+		"TemplateCode":     {a.TemplateCode},
+		"TemplateParam":    {tmplParams},
 	}
-	params["Signature"] = signAliyun("POST", "/", params, a.AccessKeySecret)
+	form.Set("Signature", signAliyunValues("POST", "/", form, a.AccessKeySecret))
 
-	form := url.Values{}
-	for k, v := range params {
-		form.Set(k, v)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.Endpoint, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
-	resp, err := a.HTTPClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("aliyun sms: %w", err)
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return fmt.Errorf("aliyun sms: read body: %w", readErr)
+	}
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("aliyun sms: http %d: %s", resp.StatusCode, string(body))
 	}
@@ -141,19 +141,16 @@ func (a *Aliyun) Send(ctx context.Context, phone, message string) error {
 	return nil
 }
 
-// --- signing helpers ---------------------------------------------------------
-
-// signAliyun produces the Signature value per
-// https://help.aliyun.com/document_detail/101343.html
-//
-//	StringToSign = HTTPMethod + "&" +
-//	               percentEncode("/") + "&" +
-//	               percentEncode(canonical-sorted-form-params-without-Signature)
-//	Signature   = base64(HMAC-SHA1(StringToSign, AccessKeySecret + "&"))
-//
-// Aliyun uses RFC 3986 percent-encoding with a custom tweak: spaces are %20,
-// asterisks are %2A, '~' is left as-is, and '+' is escaped as %20.
+// signAliyun produces the Aliyun RPC HMAC-SHA1 signature.
 func signAliyun(method, canonicalURI string, params map[string]string, secret string) string {
+	v := make(url.Values, len(params))
+	for k, val := range params {
+		v.Set(k, val)
+	}
+	return signAliyunValues(method, canonicalURI, v, secret)
+}
+
+func signAliyunValues(method, canonicalURI string, params url.Values, secret string) string {
 	keys := make([]string, 0, len(params))
 	for k := range params {
 		if k == "Signature" {
@@ -169,25 +166,20 @@ func signAliyun(method, canonicalURI string, params map[string]string, secret st
 		}
 		sb.WriteString(aliyunEscape(k))
 		sb.WriteByte('=')
-		sb.WriteString(aliyunEscape(params[k]))
+		sb.WriteString(aliyunEscape(params.Get(k)))
 	}
-	canonical := sb.String()
-	str2sign := method + "&" + aliyunEscape(canonicalURI) + "&" + aliyunEscape(canonical)
-	mac := hmac.New(sha1.New, []byte(secret+"&")) //nolint:gosec // Aliyun mandates HMAC-SHA1
-	mac.Write([]byte(str2sign))
+	mac := hmac.New(sha1.New, []byte(secret+"&")) //nolint:gosec // Aliyun Dysmsapi requires HMAC-SHA1.
+	_, _ = io.WriteString(mac, method)
+	_, _ = io.WriteString(mac, "&")
+	_, _ = io.WriteString(mac, aliyunEscape(canonicalURI))
+	_, _ = io.WriteString(mac, "&")
+	_, _ = io.WriteString(mac, aliyunEscape(sb.String()))
 	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// aliyunEscape: RFC 3986 with Aliyun's small modifications.
+// aliyunEscape applies RFC 3986 percent-encoding (`%20` for space, `%2A` for `*`, raw `~`).
 func aliyunEscape(s string) string {
-	esc := url.QueryEscape(s)
-	// QueryEscape uses + for spaces; Aliyun wants %20.
-	esc = strings.ReplaceAll(esc, "+", "%20")
-	// QueryEscape doesn't touch * but Aliyun says encode it.
-	esc = strings.ReplaceAll(esc, "*", "%2A")
-	// QueryEscape encodes ~ as %7E; Aliyun wants raw ~.
-	esc = strings.ReplaceAll(esc, "%7E", "~")
-	return esc
+	return aliyunEscaper.Replace(url.QueryEscape(s))
 }
 
 func defaultNonce() string {

@@ -6,24 +6,22 @@ import (
 	"time"
 )
 
-// Expirer is the single-method interface Run needs from MACService.
-// Defining it here (rather than importing *service.MACService) lets tests
-// pass a closure or fake without dragging in the whole service+db+firewall
-// graph just to exercise the scheduler tick.
+// Expirer expires due MAC subscriptions and removes them from the firewall.
 type Expirer interface {
 	ExpireDue(ctx context.Context) (int, error)
 }
 
-// Run blocks until ctx is canceled. Calls e.ExpireDue() once immediately
-// (so a freshly-restarted server processes any backlog) and then on each
-// tick of `interval`. Errors are logged and the loop continues — a transient
-// DB hiccup shouldn't stop the cron forever.
+// Run executes e.ExpireDue immediately and on every interval until ctx is canceled.
+// Errors are logged without stopping the loop.
 func Run(ctx context.Context, e Expirer, interval time.Duration) {
 	if interval <= 0 {
 		interval = time.Hour
 	}
 	if _, err := e.ExpireDue(ctx); err != nil {
 		log.Printf("scheduler: initial expire: %v", err)
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	t := time.NewTicker(interval)
 	defer t.Stop()

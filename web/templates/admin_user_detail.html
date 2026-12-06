@@ -13,7 +13,7 @@
     <div class="admin-header">
       <div>
         <h1>
-          <a href="/admin/users" style="color:var(--text-soft); text-decoration:none;">← 用户</a>
+          <a href="/admin/users" style="color:var(--text-soft);">← 用户</a>
           / {{.User.Phone}}
         </h1>
         <div class="crumbs">
@@ -28,13 +28,13 @@
     {{template "flash" .}}
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">账号操作</h2>
+      <h2>账号操作</h2>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
         <form method="post" action="/admin/users/suspend" style="margin:0;">
           {{template "csrf" .}}
           <input type="hidden" name="id" value="{{.User.ID}}">
           <input type="hidden" name="suspended" value="{{if .User.Suspended}}0{{else}}1{{end}}">
-          <button class="btn outline small" type="submit" style="width:auto;">
+          <button class="btn outline small" type="submit">
             {{if .User.Suspended}}恢复使用{{else}}停用账号{{end}}
           </button>
         </form>
@@ -42,7 +42,7 @@
               onsubmit="return confirm('重置 {{.User.Phone}} 的密码？\n旧密码立即失效。')">
           {{template "csrf" .}}
           <input type="hidden" name="id" value="{{.User.ID}}">
-          <button class="btn outline small" type="submit" style="width:auto;">重置密码</button>
+          <button class="btn outline small" type="submit">重置密码</button>
         </form>
         {{if .SMSAvailable}}
         <form method="post" action="/admin/users/reset-password" style="margin:0;"
@@ -50,7 +50,7 @@
           {{template "csrf" .}}
           <input type="hidden" name="id" value="{{.User.ID}}">
           <input type="hidden" name="via_sms" value="1">
-          <button class="btn outline small" type="submit" style="width:auto;">重置密码 + SMS</button>
+          <button class="btn outline small" type="submit">重置密码 + SMS</button>
         </form>
         {{end}}
         {{if .User.TOTPSecret}}
@@ -58,30 +58,30 @@
               onsubmit="return confirm('重置 {{.User.Phone}} 的二步验证？\n本人下次登录将无需 6 位验证码。')">
           {{template "csrf" .}}
           <input type="hidden" name="id" value="{{.User.ID}}">
-          <button class="btn outline small" type="submit" style="width:auto;">重置 2FA</button>
+          <button class="btn outline small" type="submit">重置 2FA</button>
         </form>
         {{end}}
         <form method="post" action="/admin/users/delete" style="margin:0;"
               onsubmit="return confirm('彻底删除 {{.User.Phone}}？该用户的 MAC 仍保留但 owner 被清空。')">
           {{template "csrf" .}}
           <input type="hidden" name="id" value="{{.User.ID}}">
-          <button class="btn danger small" type="submit" style="width:auto;">删除账号</button>
+          <button class="btn danger small" type="submit">删除账号</button>
         </form>
       </div>
     </section>
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">MAC ({{len .MACs}})</h2>
+      <h2>MAC ({{len .MACs}})</h2>
       <div class="table-wrap">
         <table class="data">
           <thead><tr><th>MAC</th><th>标签</th><th>状态</th><th>到期</th></tr></thead>
           <tbody>
             {{range .MACs}}
             <tr>
-              <td class="mono"><a href="/admin/macs/detail?mac={{.Mac}}" style="color:inherit; text-decoration:none;">{{.Mac}}</a></td>
+              <td class="mono"><a href="/admin/macs/detail?mac={{.Mac}}" style="color:inherit;">{{.Mac}}</a></td>
               <td>
                 {{.Label}}
-                {{if .Notes}}<div style="font-size:11px; color:var(--text-soft); margin-top:2px; max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="{{.Notes}}">📝 {{.Notes}}</div>{{end}}
+                {{if .Notes}}<div class="mac-note" title="{{.Notes}}">📝 {{.Notes}}</div>{{end}}
               </td>
               <td><span class="pill {{.Status}}">{{.Status}}</span></td>
               <td>{{formatTime .ExpiresAt}}</td>
@@ -95,7 +95,7 @@
     </section>
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">订单 ({{len .Orders}})</h2>
+      <h2>订单 ({{len .Orders}})</h2>
       <div class="table-wrap">
         <table class="data">
           <thead><tr><th>订单号</th><th>MAC</th><th>金额</th><th>状态</th><th>创建</th></tr></thead>
@@ -117,7 +117,7 @@
     </section>
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">活动会话 ({{len .Sessions}})</h2>
+      <h2>活动会话 ({{len .Sessions}})</h2>
       <div class="table-wrap">
         <table class="data">
           <thead><tr><th>Token (前 8 位)</th><th>到期</th></tr></thead>
@@ -137,7 +137,7 @@
 
     {{if .User.TOTPSecret}}{{if .TrustedDevices}}
     <section class="admin-card">
-      <h2 style="margin-top:0;">受信任设备 ({{len .TrustedDevices}})</h2>
+      <h2>受信任设备 ({{len .TrustedDevices}})</h2>
       <div class="table-wrap">
         <table class="data">
           <thead><tr><th>标签</th><th>最近活动</th><th>到期</th></tr></thead>
@@ -157,7 +157,7 @@
 
     {{if .SMSLogs}}
     <section class="admin-card">
-      <h2 style="margin-top:0;">最近 30 条 SMS 投递 ({{len .SMSLogs}})</h2>
+      <h2>最近 30 条 SMS 投递 ({{len .SMSLogs}})</h2>
       <p class="desc">支持工单经常需要确认"我们到底给客户发了什么"——这里按手机号展示。
         点 <a href="/admin/sms-log?phone={{.User.Phone}}">查看全部</a> 查全量。</p>
       <div class="table-wrap">
@@ -168,7 +168,7 @@
             <tr>
               <td style="color:var(--text-soft); white-space:nowrap;">{{formatTime .SentAt}}</td>
               <td><code>{{.Provider}}</code></td>
-              <td class="mono small">{{.Message}}</td>
+              <td class="mono">{{.Message}}</td>
               <td>
                 {{if .Success}}<span class="pill paid">OK</span>
                 {{else}}<span class="pill failed" title="{{.ErrorMsg}}">FAIL</span>{{end}}
@@ -182,7 +182,7 @@
     {{end}}
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">最近 30 条审计</h2>
+      <h2>最近 30 条审计</h2>
       <div class="table-wrap">
         <table class="data">
           <thead><tr><th>时间</th><th>事件</th><th>IP</th><th>详情</th></tr></thead>

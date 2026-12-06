@@ -1,24 +1,37 @@
-// Portal client. Talks to /api/pay/* on the same host.
+// Captive portal payment client (/api/pay/*).
 (function () {
   'use strict';
 
   const $ = (sel) => document.querySelector(sel);
-  const modal      = $('#qr-modal');
-  const qrImage    = $('#qr-image');
-  const qrAmount   = $('#qr-amount');
-  const qrStatus   = $('#qr-status');
-  const qrTitle    = $('#qr-title');
-  const qrClose    = $('#qr-close');
-  const macInput   = $('#mac-input');
+  const modal    = $('#qr-modal');
+  const qrImage  = $('#qr-image');
+  const qrAmount = $('#qr-amount');
+  const qrStatus = $('#qr-status');
+  const qrTitle  = $('#qr-title');
+  const qrClose  = $('#qr-close');
+  const macInput = $('#mac-input');
 
   let pollTimer = null;
+  let waitAbort = null;
 
   function show(msg) { qrStatus.textContent = msg; qrStatus.classList.remove('paid'); }
   function paid(msg) { qrStatus.textContent = msg; qrStatus.classList.add('paid'); }
 
+  function stopPolling() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (waitAbort) { waitAbort.abort(); waitAbort = null; }
+  }
+
+  function onPaid(mac) {
+    stopPolling();
+    paid('✓ 支付成功，3 秒后跳转…');
+    setTimeout(() => {
+      window.location = '/pay/success?mac=' + encodeURIComponent(mac);
+    }, 3000);
+  }
+
   function getMAC() {
-    const v = (macInput && macInput.value || '').trim().toUpperCase();
-    return v;
+    return (macInput && macInput.value || '').trim().toUpperCase();
   }
 
   function getPlan() {
@@ -27,6 +40,7 @@
   }
 
   async function startPay(provider) {
+    stopPolling();
     const mac = getMAC();
     const plan = getPlan();
     if (!mac) { alert('请填入 MAC 地址'); return; }
@@ -42,7 +56,7 @@
       const r = await fetch('/api/pay/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mac, plan, provider })
+        body: JSON.stringify({ mac, plan, provider }),
       });
       const data = await r.json();
       if (!r.ok) { show('下单失败：' + (data.error || r.status)); return; }
@@ -55,38 +69,28 @@
     }
   }
 
-  // Long-poll via /api/pay/wait — the server holds the connection up to 60s
-  // and returns instantly when the order goes paid. Loop until paid or user
-  // closes the modal. Falls back to 2s short-poll on /api/pay/status if /wait
-  // is somehow unavailable.
-  let waitAbort = null;
+  // Long-poll /api/pay/wait (60s hold); fall back to 2s /api/pay/status polling.
   async function startPolling(orderNo, mac) {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    if (waitAbort) waitAbort.abort();
-    waitAbort = new AbortController();
+    stopPolling();
+    const abort = new AbortController();
+    waitAbort = abort;
 
-    const deadline = Date.now() + 8 * 60 * 1000; // total cap: 8 minutes
+    const deadline = Date.now() + 8 * 60 * 1000;
     while (Date.now() < deadline) {
       try {
         const r = await fetch('/api/pay/wait?order_no=' + encodeURIComponent(orderNo),
-                              { signal: waitAbort.signal });
+                              { signal: abort.signal });
         if (!r.ok) {
-          // /wait not supported? fall back.
           fallbackPoll(orderNo, mac);
           return;
         }
         const data = await r.json();
         if (data.status === 'paid') {
-          paid('✓ 支付成功，3 秒后跳转…');
-          setTimeout(() => {
-            window.location = '/pay/success?mac=' + encodeURIComponent(mac);
-          }, 3000);
+          onPaid(mac);
           return;
         }
-        // status=pending → re-issue the long-poll.
       } catch (e) {
         if (e.name === 'AbortError') return;
-        // network blip; back off briefly
         await new Promise(r => setTimeout(r, 1500));
       }
     }
@@ -102,14 +106,11 @@
         if (!r.ok) return;
         const data = await r.json();
         if (data.status === 'paid') {
-          clearInterval(pollTimer);
-          paid('✓ 支付成功，3 秒后跳转…');
-          setTimeout(() => {
-            window.location = '/pay/success?mac=' + encodeURIComponent(mac);
-          }, 3000);
+          onPaid(mac);
+          return;
         }
       } catch (_) {}
-      if (tries > 240) { clearInterval(pollTimer); show('支付超时，请关闭重试'); }
+      if (tries > 240) { stopPolling(); show('支付超时，请关闭重试'); }
     }, 2000);
   }
 
@@ -119,11 +120,12 @@
 
   qrClose && qrClose.addEventListener('click', () => {
     modal.classList.add('hidden');
-    if (pollTimer) clearInterval(pollTimer);
-    if (waitAbort) waitAbort.abort();
+    stopPolling();
   });
 
-  // Format mac input as user types
+  window.addEventListener('pagehide', stopPolling);
+
+  // Format manual MAC input as colon-separated hex pairs.
   if (macInput && !macInput.value) {
     macInput.addEventListener('input', () => {
       let v = macInput.value.toUpperCase().replace(/[^0-9A-F]/g, '');

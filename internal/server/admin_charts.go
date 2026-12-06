@@ -3,15 +3,13 @@ package server
 import (
 	"context"
 	"net/http"
-	"sort"
 	"time"
 
 	"router-billing/internal/config"
 	"router-billing/internal/models"
 )
 
-// GET /admin/charts.json — last 30 days of stats_daily snapshots, with today's
-// live numbers patched on the tail point so the chart is fresh.
+// handleAdminCharts serves GET /admin/charts.json with up to 30 daily snapshots plus live today totals.
 func (a *App) handleAdminCharts(w http.ResponseWriter, r *http.Request) {
 	rows, err := a.DB.ListStatsDaily(r.Context(), 30)
 	if err != nil {
@@ -19,7 +17,8 @@ func (a *App) handleAdminCharts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	live, _ := a.DB.Stats(r.Context())
-	today := time.Now().UTC().Format("2006-01-02")
+	now := time.Now().UTC()
+	today := now.Format("2006-01-02")
 	if len(rows) == 0 || rows[len(rows)-1].Day != today {
 		rows = append(rows, models.StatsDaily{
 			Day:          today,
@@ -27,7 +26,7 @@ func (a *App) handleAdminCharts(w http.ResponseWriter, r *http.Request) {
 			MacActive:    live.Active,
 			UsersTotal:   live.Users,
 			RevenueCents: live.RevenueCents,
-			SnapshotAt:   time.Now().UTC(),
+			SnapshotAt:   now,
 		})
 	} else {
 		i := len(rows) - 1
@@ -39,10 +38,9 @@ func (a *App) handleAdminCharts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"rows": rows})
 }
 
-// effectivePlans returns the merged config + DB plan set.
-// DB overrides config; disabled DB plans remove config plans of the same key.
+// effectivePlans returns the active plan set with DB overrides applied onto config defaults.
 func (a *App) effectivePlans(ctx context.Context) map[string]config.Plan {
-	out := map[string]config.Plan{}
+	out := make(map[string]config.Plan, len(a.Cfg.Plans))
 	for k, p := range a.Cfg.Plans {
 		out[k] = p
 	}
@@ -56,17 +54,4 @@ func (a *App) effectivePlans(ctx context.Context) map[string]config.Plan {
 		}
 	}
 	return out
-}
-
-// effectivePlanKeys returns the keys in stable order (by days asc).
-func (a *App) effectivePlanKeys(ctx context.Context) []string {
-	plans := a.effectivePlans(ctx)
-	keys := make([]string, 0, len(plans))
-	for k := range plans {
-		keys = append(keys, k)
-	}
-	sort.SliceStable(keys, func(i, j int) bool {
-		return plans[keys[i]].Days < plans[keys[j]].Days
-	})
-	return keys
 }

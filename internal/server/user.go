@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net"
@@ -11,29 +12,27 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
-
 	"router-billing/internal/db"
 	"router-billing/internal/models"
 )
 
-const userCookieName = "rb_user"
-const userPendingCookie = "rb_user_pending"
-const userTrustedCookie = "rb_user_trusted"
-const userPending2FATTL = 5 * time.Minute
-const userTrustedTTL = 30 * 24 * time.Hour // 30-day trust window
+const (
+	userCookieName    = "rb_user"
+	userPendingCookie = "rb_user_pending"
+	userTrustedCookie = "rb_user_trusted"
+	userPending2FATTL = 5 * time.Minute
+	userTrustedTTL    = 30 * 24 * time.Hour
+)
 
-// User session lifetime is config.Security.UserSessionTTL() — defaults to
-// 30d, range 1..365. See internal/config/config.go.
-
-// userCtx assembles the common data passed to every user-facing template.
+// userCtx assembles common template data for user-facing pages.
 func (a *App) userCtx(r *http.Request, page string, extra map[string]any) map[string]any {
+	q := r.URL.Query()
 	out := map[string]any{
 		"Version":   a.Version,
 		"Page":      page,
-		"OK":        r.URL.Query().Get("ok"),
-		"Err":       userErrLabel(r.URL.Query().Get("err")),
-		"CSRFToken": csrfFromContext(r.Context()),
+		"OK":        q.Get("ok"),
+		"Err":       userErrLabel(q.Get("err")),
+		"CSRFToken": csrfToken(r),
 	}
 	for k, v := range extra {
 		out[k] = v
@@ -67,7 +66,7 @@ func userErrLabel(code string) string {
 		return "验证码已过期，请重新申请"
 	case "too_many_attempts":
 		return "验证次数过多，请重新申请验证码"
-	case "password_reset":
+	case "password_reset", "2fa_disabled", "signed_out_others":
 		return ""
 	case "2fa_expired":
 		return "二步验证会话已过期，请重新登录"
@@ -81,10 +80,6 @@ func userErrLabel(code string) string {
 		return "二步验证已开启，无需重复开启"
 	case "2fa_not_enrolled":
 		return "尚未开启二步验证"
-	case "2fa_disabled":
-		return ""
-	case "signed_out_others":
-		return ""
 	case "no_mac":
 		return "未检测到本设备 MAC，请连接到收费 SSID 后重试"
 	case "replace_failed":
@@ -98,8 +93,8 @@ func userErrLabel(code string) string {
 
 func (a *App) requireUser(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid := a.currentUserID(r)
-		if uid == 0 {
+		user := a.currentUser(r)
+		if user == nil {
 			http.Redirect(w, r, "/user/login?next="+r.URL.RequestURI(), http.StatusSeeOther)
 			return
 		}
@@ -107,34 +102,43 @@ func (a *App) requireUser(h http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "CSRF token invalid — please refresh the page and retry", http.StatusForbidden)
 			return
 		}
-		h(w, r)
+		ctx := context.WithValue(r.Context(), authedUserCtxKey, user)
+		h(w, r.WithContext(ctx))
 	}
 }
 
-func (a *App) currentUserID(r *http.Request) int64 {
-	c, err := r.Cookie(userCookieName)
-	if err != nil || c.Value == "" {
-		return 0
+// currentUser returns the authenticated non-suspended user, caching it in request context when wrapped by requireUser.
+func (a *App) currentUser(r *http.Request) *models.User {
+	if u, ok := r.Context().Value(authedUserCtxKey).(*models.User); ok && u != nil {
+		return u
 	}
-	sess, err := a.DB.GetSession(r.Context(), c.Value)
+	tok := cookieValue(r, userCookieName)
+	if tok == "" {
+		return nil
+	}
+	sess, err := a.DB.GetSession(r.Context(), tok)
 	if err != nil || sess == nil || sess.Kind != "user" || sess.UserID == nil {
-		return 0
+		return nil
 	}
-	// SECURITY: re-check the user's current state on every request. The
-	// /admin/users/suspend handler already kills sessions on suspend, but
-	// this defends against the (DB write failure, replay attack, race with
-	// concurrent admin actions) where a stale session lingers.
-	if u, err := a.DB.GetUser(r.Context(), *sess.UserID); err == nil && u != nil && u.Suspended {
-		return 0
+	u, err := a.DB.GetUser(r.Context(), *sess.UserID)
+	if err != nil || u == nil || u.Suspended {
+		return nil
 	}
-	return *sess.UserID
+	return u
+}
+
+func (a *App) currentUserID(r *http.Request) int64 {
+	if u := a.currentUser(r); u != nil {
+		return u.ID
+	}
+	return 0
 }
 
 func (a *App) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		a.render(w, "user_login.html", a.userCtx(r, "login", map[string]any{
 			"Next":         r.URL.Query().Get("next"),
-			"SMSAvailable": a.SMS.Available(),
+			"SMSAvailable": a.smsAvailable(),
 		}))
 		return
 	}
@@ -142,7 +146,8 @@ func (a *App) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method", http.StatusMethodNotAllowed)
 		return
 	}
-	if !a.loginLimiter.allow(clientIP(r)) {
+	ip := clientIP(r)
+	if !a.loginLimiter.allow(ip) {
 		http.Redirect(w, r, "/user/login?err=rate_limited", http.StatusSeeOther)
 		return
 	}
@@ -156,7 +161,6 @@ func (a *App) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/user/login?err=bad_phone", http.StatusSeeOther)
 		return
 	}
-	// Phone-keyed rate limit prevents distributed attacks against one account.
 	if !a.loginByPhoneLimit.allow(phone) {
 		http.Redirect(w, r, "/user/login?err=rate_limited", http.StatusSeeOther)
 		return
@@ -167,13 +171,13 @@ func (a *App) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/user/login?err=internal", http.StatusSeeOther)
 		return
 	}
-	if user == nil || bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) != nil {
-		a.DB.Audit(r.Context(), "user:"+phone, "login_failed", "", clientIP(r))
+	if user == nil || !bcryptMatch(user.PasswordHash, password) {
+		a.DB.Audit(r.Context(), "user:"+phone, "login_failed", "", ip)
 		http.Redirect(w, r, "/user/login?err=bad_credentials", http.StatusSeeOther)
 		return
 	}
 	if user.Suspended {
-		a.DB.Audit(r.Context(), "user:"+phone, "login_suspended", "", clientIP(r))
+		a.DB.Audit(r.Context(), "user:"+phone, "login_suspended", "", ip)
 		http.Redirect(w, r, "/user/login?err=suspended", http.StatusSeeOther)
 		return
 	}
@@ -183,18 +187,10 @@ func (a *App) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		next = "/user/me"
 	}
 
-	// If 2FA is enrolled, hold the session in pending state until the user
-	// submits a valid TOTP code. Same shape as the admin 2FA flow (see
-	// admin_2fa.go) so the security guarantees match.
-	//
-	// Exception: if the browser presents a valid trusted-device cookie for
-	// this user, the password we just verified is treated as full auth and
-	// we skip the 2FA challenge. The trust cookie alone isn't a free pass —
-	// it requires the user's current password too.
 	if user.TOTPSecret != "" {
 		if a.consumeTrustedDeviceCookie(w, r, user.ID) {
 			a.startUserSession(w, r, user)
-			a.DB.Audit(r.Context(), "user:"+user.Phone, "login", "", "via=trusted_device ip="+clientIP(r))
+			a.DB.Audit(r.Context(), "user:"+user.Phone, "login", "", "via=trusted_device ip="+ip)
 			http.Redirect(w, r, next, http.StatusSeeOther)
 			return
 		}
@@ -204,27 +200,16 @@ func (a *App) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/user/login?err=internal", http.StatusSeeOther)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name:     userPendingCookie,
-			Value:    ptok,
-			Path:     "/user",
-			HttpOnly: true,
-			Secure:   isHTTPS(r),
-			SameSite: http.SameSiteLaxMode,
-			MaxAge:   int(userPending2FATTL.Seconds()),
-		})
+		setCookie(w, r, userPendingCookie, ptok, "/user", int(userPending2FATTL.Seconds()), true)
 		http.Redirect(w, r, "/user/login/2fa?next="+url.QueryEscape(next), http.StatusSeeOther)
 		return
 	}
 
 	a.startUserSession(w, r, user)
-	a.DB.Audit(r.Context(), "user:"+user.Phone, "login", "", clientIP(r))
+	a.DB.Audit(r.Context(), "user:"+user.Phone, "login", "", ip)
 	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
-// passwordValidatorFor returns the password-policy function selected by
-// config.security.password_strength. Used at register / password-change /
-// forgot-password reset so all three paths share one policy.
 func (a *App) passwordValidatorFor() func(string) bool {
 	if a.Cfg.Security.PasswordStrengthStrict() {
 		return models.ValidPasswordStrong
@@ -241,7 +226,8 @@ func (a *App) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method", http.StatusMethodNotAllowed)
 		return
 	}
-	if !a.registerLimiter.allow(clientIP(r)) {
+	ip := clientIP(r)
+	if !a.registerLimiter.allow(ip) {
 		http.Redirect(w, r, "/user/register?err=rate_limited", http.StatusSeeOther)
 		return
 	}
@@ -263,19 +249,19 @@ func (a *App) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/user/register?err=phone_exists", http.StatusSeeOther)
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
+	hash, err := bcryptHash(password)
 	if err != nil {
 		http.Redirect(w, r, "/user/register?err=internal", http.StatusSeeOther)
 		return
 	}
-	user, err := a.DB.CreateUser(r.Context(), phone, string(hash))
+	user, err := a.DB.CreateUser(r.Context(), phone, hash)
 	if err != nil {
 		log.Printf("create user %s: %v", phone, err)
 		http.Redirect(w, r, "/user/register?err=internal", http.StatusSeeOther)
 		return
 	}
 	a.startUserSession(w, r, user)
-	a.DB.Audit(r.Context(), "user:"+phone, "register", "", clientIP(r))
+	a.DB.Audit(r.Context(), "user:"+phone, "register", "", ip)
 	http.Redirect(w, r, "/user/me?ok=registered", http.StatusSeeOther)
 }
 
@@ -287,40 +273,25 @@ func (a *App) startUserSession(w http.ResponseWriter, r *http.Request, u *models
 		log.Printf("create user session: %v", err)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     userCookieName,
-		Value:    token,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   isHTTPS(r),
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(ttl.Seconds()),
-	})
+	setCookie(w, r, userCookieName, token, "/", int(ttl.Seconds()), true)
 }
 
 func (a *App) handleUserLogout(w http.ResponseWriter, r *http.Request) {
-	if c, _ := r.Cookie(userCookieName); c != nil {
-		_ = a.DB.DeleteSession(r.Context(), c.Value)
+	if tok := cookieValue(r, userCookieName); tok != "" {
+		_ = a.DB.DeleteSession(r.Context(), tok)
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     userCookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   isHTTPS(r),
-	})
+	clearCookie(w, r, userCookieName, "/")
 	http.Redirect(w, r, "/portal", http.StatusSeeOther)
 }
 
-// GET /user/me
+// handleUserMe renders GET /user/me with devices, orders, sessions, and recent audit activity.
 func (a *App) handleUserMe(w http.ResponseWriter, r *http.Request) {
-	uid := a.currentUserID(r)
-	user, err := a.DB.GetUser(r.Context(), uid)
-	if err != nil || user == nil {
+	user := a.currentUser(r)
+	if user == nil {
 		http.Redirect(w, r, "/user/login", http.StatusSeeOther)
 		return
 	}
+	uid := user.ID
 	macs, _ := a.DB.ListMACsForUser(r.Context(), uid)
 	orders, _ := a.DB.ListOrdersForUser(r.Context(), uid, 20)
 
@@ -333,10 +304,6 @@ func (a *App) handleUserMe(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Last 10 audit entries for this account — login successes/failures,
-	// 2FA events, password resets, etc. Filter by actor pattern that matches
-	// both "user:<phone>" (real events) and "user-attempt:<phone>" (failed
-	// logins that never got a session).
 	activity, _ := a.DB.SearchAudit(r.Context(), db.AuditFilter{
 		Actor: ":" + user.Phone,
 		Limit: 10,
@@ -358,9 +325,6 @@ func (a *App) handleUserMe(w http.ResponseWriter, r *http.Request) {
 	}))
 }
 
-// activityView is what the template renders per row — a human-readable
-// label + extracted timestamp + best-effort IP pulled from the detail
-// string (which we write as "... ip=10.0.0.5").
 type activityView struct {
 	When   string
 	Label  string
@@ -381,8 +345,6 @@ func formatActivity(entries []db.AuditEntry) []activityView {
 	return out
 }
 
-// activityLabel translates the bare action string into a user-facing label.
-// Unknown actions fall through as themselves so we never silently lose data.
 func activityLabel(a string) string {
 	switch a {
 	case "login":
@@ -436,8 +398,6 @@ func activityLabel(a string) string {
 	}
 }
 
-// extractIPFromDetail pulls "ip=10.0.0.5" out of the detail string. Returns
-// "" if no such substring; the template hides the column on empty.
 func extractIPFromDetail(detail string) string {
 	const key = "ip="
 	idx := strings.Index(detail, key)
@@ -453,16 +413,14 @@ func extractIPFromDetail(detail string) string {
 	return rest
 }
 
-// POST /user/macs/replace  {old_mac, new_mac?}
-// new_mac defaults to the detected MAC of the requesting device.
+// handleUserReplaceMAC replaces an owned active MAC with new_mac (or the caller's detected MAC).
 func (a *App) handleUserReplaceMAC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/user/me", http.StatusSeeOther)
 		return
 	}
-	uid := a.currentUserID(r)
-	user, err := a.DB.GetUser(r.Context(), uid)
-	if err != nil || user == nil {
+	user := a.currentUser(r)
+	if user == nil {
 		http.Redirect(w, r, "/user/login", http.StatusSeeOther)
 		return
 	}
@@ -488,8 +446,8 @@ func (a *App) handleUserReplaceMAC(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/user/me?ok=nochange", http.StatusSeeOther)
 		return
 	}
-	if _, err := a.MACSvc.Replace(r.Context(), uid, oldMac, newMac, ""); err != nil {
-		log.Printf("user replace %s->%s for %d: %v", oldMac, newMac, uid, err)
+	if _, err := a.MACSvc.Replace(r.Context(), user.ID, oldMac, newMac, ""); err != nil {
+		log.Printf("user replace %s->%s for %d: %v", oldMac, newMac, user.ID, err)
 		http.Redirect(w, r, "/user/me?err=replace_failed", http.StatusSeeOther)
 		return
 	}
@@ -497,15 +455,13 @@ func (a *App) handleUserReplaceMAC(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/user/me?ok=replaced", http.StatusSeeOther)
 }
 
-// POST /user/macs/claim  — claim the current device's MAC as their own.
-// Only succeeds if the MAC has an active subscription that no other user owns.
+// handleUserClaimMAC binds the caller's currently active unowned MAC to their user account.
 func (a *App) handleUserClaimMAC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/user/me", http.StatusSeeOther)
 		return
 	}
-	uid := a.currentUserID(r)
-	user, _ := a.DB.GetUser(r.Context(), uid)
+	user := a.currentUser(r)
 	if user == nil {
 		http.Redirect(w, r, "/user/login", http.StatusSeeOther)
 		return
@@ -517,15 +473,14 @@ func (a *App) handleUserClaimMAC(w http.ResponseWriter, r *http.Request) {
 	}
 	existing, _ := a.DB.GetMAC(r.Context(), mac)
 	if existing == nil || existing.Status != models.MACActive || existing.ExpiresAt.Before(time.Now()) {
-		// Nothing to claim — direct users to buy time instead.
 		http.Redirect(w, r, "/portal?mac="+mac, http.StatusSeeOther)
 		return
 	}
+	uid := user.ID
 	if existing.UserID != nil && *existing.UserID != uid {
 		http.Redirect(w, r, "/user/me?err=replace_failed", http.StatusSeeOther)
 		return
 	}
-	// Take ownership without changing expiry/days (days=0 + active+future-expiry → no-op).
 	if _, err := a.DB.UpsertMAC(r.Context(), mac, "", 0, &uid); err != nil {
 		http.Redirect(w, r, "/user/me?err=internal", http.StatusSeeOther)
 		return
@@ -534,16 +489,14 @@ func (a *App) handleUserClaimMAC(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/user/me?ok=claimed", http.StatusSeeOther)
 }
 
-// POST /user/macs/label  {mac, label}
-// Only allowed if the MAC belongs to the current user.
+// handleUserLabelMAC updates the display label on a MAC owned by the authenticated user.
 func (a *App) handleUserLabelMAC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/user/me", http.StatusSeeOther)
 		return
 	}
-	uid := a.currentUserID(r)
-	user, err := a.DB.GetUser(r.Context(), uid)
-	if err != nil || user == nil {
+	user := a.currentUser(r)
+	if user == nil {
 		http.Redirect(w, r, "/user/login", http.StatusSeeOther)
 		return
 	}
@@ -556,12 +509,9 @@ func (a *App) handleUserLabelMAC(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/user/me?err=replace_failed", http.StatusSeeOther)
 		return
 	}
-	label := strings.TrimSpace(r.PostForm.Get("label"))
-	if len(label) > 60 {
-		label = label[:60]
-	}
+	label := truncateStr(r.PostForm.Get("label"), 60)
 	existing, _ := a.DB.GetMAC(r.Context(), mac)
-	if existing == nil || existing.UserID == nil || *existing.UserID != uid {
+	if existing == nil || existing.UserID == nil || *existing.UserID != user.ID {
 		http.Redirect(w, r, "/user/me?err=replace_failed", http.StatusSeeOther)
 		return
 	}
@@ -574,19 +524,14 @@ func (a *App) handleUserLabelMAC(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/user/me?ok=label", http.StatusSeeOther)
 }
 
-// POST /user/notifications  {notify_expiry=on|""}
-//
-// Toggle the per-user opt-out for the 套餐到期提醒 SMS loop. Posting with
-// the `notify_expiry` field present (HTML checkbox semantics — value is
-// "on" when checked, absent when unchecked) flips the flag accordingly.
+// handleUserNotificationPrefs updates the user's SMS expiry-reminder preference.
 func (a *App) handleUserNotificationPrefs(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/user/me", http.StatusSeeOther)
 		return
 	}
-	uid := a.currentUserID(r)
-	user, err := a.DB.GetUser(r.Context(), uid)
-	if err != nil || user == nil {
+	user := a.currentUser(r)
+	if user == nil {
 		http.Redirect(w, r, "/user/login", http.StatusSeeOther)
 		return
 	}
@@ -594,9 +539,10 @@ func (a *App) handleUserNotificationPrefs(w http.ResponseWriter, r *http.Request
 		http.Error(w, "form", http.StatusBadRequest)
 		return
 	}
-	on := r.PostForm.Get("notify_expiry") == "on" || r.PostForm.Get("notify_expiry") == "1"
-	if err := a.DB.SetUserNotifyExpiry(r.Context(), uid, on); err != nil {
-		log.Printf("user notify-expiry %d: %v", uid, err)
+	val := r.PostForm.Get("notify_expiry")
+	on := val == "on" || val == "1"
+	if err := a.DB.SetUserNotifyExpiry(r.Context(), user.ID, on); err != nil {
+		log.Printf("user notify-expiry %d: %v", user.ID, err)
 		http.Redirect(w, r, "/user/me?err=internal", http.StatusSeeOther)
 		return
 	}
@@ -608,22 +554,14 @@ func (a *App) handleUserNotificationPrefs(w http.ResponseWriter, r *http.Request
 	http.Redirect(w, r, "/user/me?ok=prefs", http.StatusSeeOther)
 }
 
-// GET /user/account/export
-//
-// User-driven data export — JSON file with everything we hold about the
-// user (account profile, MACs, orders, last 100 audit entries). Companion
-// to the /user/account/delete handler; together they give a basic
-// portability + erasure surface for any privacy regime that asks.
-//
-// Excludes the obvious secrets: password hash, TOTP secret, trusted-
-// device tokens. Anything that would help an attacker stays out.
+// handleUserAccountExport streams a JSON archive of the authenticated user's profile, MACs, orders, and activity.
 func (a *App) handleUserAccountExport(w http.ResponseWriter, r *http.Request) {
-	uid := a.currentUserID(r)
-	user, err := a.DB.GetUser(r.Context(), uid)
-	if err != nil || user == nil {
+	user := a.currentUser(r)
+	if user == nil {
 		http.Redirect(w, r, "/user/login", http.StatusSeeOther)
 		return
 	}
+	uid := user.ID
 	macs, _ := a.DB.ListMACsForUser(r.Context(), uid)
 	orders, _ := a.DB.ListOrdersForUser(r.Context(), uid, 500)
 	activity, _ := a.DB.SearchAudit(r.Context(), db.AuditFilter{
@@ -670,26 +608,14 @@ func (a *App) handleUserAccountExport(w http.ResponseWriter, r *http.Request) {
 	a.DB.Audit(r.Context(), "user:"+user.Phone, "account_export", "", "ip="+clientIP(r))
 }
 
-// POST /user/account/delete  {password}
-//
-// User-driven account deletion (GDPR-style "right to be forgotten"). Requires
-// the current password to confirm intent. Cascades:
-//   - users row hard-deleted
-//   - sessions for this user dropped (DeleteUser already does this)
-//   - macs.user_id / orders.user_id flip to NULL (FK ON DELETE SET NULL)
-//   - audit_log entries stay (they're already keyed by phone, not user_id,
-//     and the audit history is what makes "this account existed" recoverable
-//     for fraud-investigation purposes)
-//
-// Browser is signed out via the same cookie-wipe the logout handler does.
+// handleUserAccountDelete deletes the authenticated user's account after verifying their current password.
 func (a *App) handleUserAccountDelete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/user/me", http.StatusSeeOther)
 		return
 	}
-	uid := a.currentUserID(r)
-	user, err := a.DB.GetUser(r.Context(), uid)
-	if err != nil || user == nil {
+	user := a.currentUser(r)
+	if user == nil {
 		http.Redirect(w, r, "/user/login", http.StatusSeeOther)
 		return
 	}
@@ -697,68 +623,55 @@ func (a *App) handleUserAccountDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "form", http.StatusBadRequest)
 		return
 	}
-	pw := r.PostForm.Get("password")
-	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(pw)) != nil {
+	if !bcryptMatch(user.PasswordHash, r.PostForm.Get("password")) {
 		a.DB.Audit(r.Context(), "user:"+user.Phone, "account_delete_failed", "",
 			"reason=bad_password ip="+clientIP(r))
 		http.Redirect(w, r, "/user/me?err=bad_credentials", http.StatusSeeOther)
 		return
 	}
-	if err := a.DB.DeleteUser(r.Context(), uid); err != nil {
-		log.Printf("user self-delete %d: %v", uid, err)
+	if err := a.DB.DeleteUser(r.Context(), user.ID); err != nil {
+		log.Printf("user self-delete %d: %v", user.ID, err)
 		http.Redirect(w, r, "/user/me?err=internal", http.StatusSeeOther)
 		return
 	}
 	a.DB.Audit(r.Context(), "user:"+user.Phone, "account_self_deleted", "",
 		"ip="+clientIP(r))
-	// Wipe the cookie on the calling browser.
-	http.SetCookie(w, &http.Cookie{
-		Name: userCookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true,
-	})
-	http.SetCookie(w, &http.Cookie{
-		Name: userTrustedCookie, Value: "", Path: "/user", MaxAge: -1, HttpOnly: true,
-	})
+	clearCookie(w, r, userCookieName, "/")
+	clearCookie(w, r, userTrustedCookie, "/user")
 	http.Redirect(w, r, "/portal?ok=account_deleted", http.StatusSeeOther)
 }
 
-// POST /user/sessions/sign-out-others — kills every session for this user
-// EXCEPT the one making the request. Useful from /user/me when the user
-// suspects their account was accessed elsewhere.
+// handleUserSignOutOthers revokes all sessions for the authenticated user except the current browser session.
 func (a *App) handleUserSignOutOthers(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/user/me", http.StatusSeeOther)
 		return
 	}
-	uid := a.currentUserID(r)
-	user, err := a.DB.GetUser(r.Context(), uid)
-	if err != nil || user == nil {
+	user := a.currentUser(r)
+	if user == nil {
 		http.Redirect(w, r, "/user/login", http.StatusSeeOther)
 		return
 	}
-	keep := ""
-	if c, _ := r.Cookie(userCookieName); c != nil {
-		keep = c.Value
-	}
-	n, err := a.DB.DeleteUserSessionsExcept(r.Context(), uid, keep)
+	keep := cookieValue(r, userCookieName)
+	n, err := a.DB.DeleteUserSessionsExcept(r.Context(), user.ID, keep)
 	if err != nil {
-		log.Printf("sign-out-others %d: %v", uid, err)
+		log.Printf("sign-out-others %d: %v", user.ID, err)
 		http.Redirect(w, r, "/user/me?err=internal", http.StatusSeeOther)
 		return
 	}
 	a.DB.Audit(r.Context(), "user:"+user.Phone, "sessions_revoked_others", "",
-		"killed="+strconv.Itoa(int(n))+" ip="+clientIP(r))
+		"killed="+strconv.FormatInt(n, 10)+" ip="+clientIP(r))
 	http.Redirect(w, r, "/user/me?ok=signed_out_others", http.StatusSeeOther)
 }
 
-// POST /user/password  {old, new}
+// handleUserPassword changes the authenticated user's password after verifying old_password.
 func (a *App) handleUserPassword(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/user/me", http.StatusSeeOther)
 		return
 	}
-	uid := a.currentUserID(r)
-	user, err := a.DB.GetUser(r.Context(), uid)
-	if err != nil || user == nil {
+	user := a.currentUser(r)
+	if user == nil {
 		http.Redirect(w, r, "/user/login", http.StatusSeeOther)
 		return
 	}
@@ -768,7 +681,7 @@ func (a *App) handleUserPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	old := r.PostForm.Get("old_password")
 	newP := r.PostForm.Get("new_password")
-	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(old)) != nil {
+	if !bcryptMatch(user.PasswordHash, old) {
 		http.Redirect(w, r, "/user/me?err=bad_credentials", http.StatusSeeOther)
 		return
 	}
@@ -776,8 +689,12 @@ func (a *App) handleUserPassword(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/user/me?err=bad_password", http.StatusSeeOther)
 		return
 	}
-	hash, _ := bcrypt.GenerateFromPassword([]byte(newP), bcryptCost)
-	if err := a.DB.UpdateUserPassword(r.Context(), uid, string(hash)); err != nil {
+	hash, err := bcryptHash(newP)
+	if err != nil {
+		http.Redirect(w, r, "/user/me?err=internal", http.StatusSeeOther)
+		return
+	}
+	if err := a.DB.UpdateUserPassword(r.Context(), user.ID, hash); err != nil {
 		http.Redirect(w, r, "/user/me?err=internal", http.StatusSeeOther)
 		return
 	}
@@ -785,12 +702,10 @@ func (a *App) handleUserPassword(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/user/me?ok=password", http.StatusSeeOther)
 }
 
-// --- small bits ---
-
 func clientIP(r *http.Request) string {
 	if h := r.Header.Get("X-Forwarded-For"); h != "" {
-		if i := strings.Index(h, ","); i >= 0 {
-			return strings.TrimSpace(h[:i])
+		if head, _, ok := strings.Cut(h, ","); ok {
+			return strings.TrimSpace(head)
 		}
 		return strings.TrimSpace(h)
 	}
@@ -801,47 +716,65 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-// --- rate limiter ---
+const rateLimiterMaxKeys = 4096
 
+// rateLimiter implements a bounded in-memory sliding-window counter storing UnixNano timestamps.
 type rateLimiter struct {
 	mu     sync.Mutex
-	hits   map[string][]time.Time
+	hits   map[string][]int64
 	max    int
 	window time.Duration
 }
 
 func newRateLimiter(max int, window time.Duration) *rateLimiter {
-	return &rateLimiter{hits: make(map[string][]time.Time), max: max, window: window}
+	return &rateLimiter{hits: make(map[string][]int64), max: max, window: window}
 }
 
 func (rl *rateLimiter) allow(key string) bool {
 	if key == "" {
 		return true
 	}
+	now := time.Now().UnixNano()
+	cutoff := now - int64(rl.window)
+
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	now := time.Now()
-	cutoff := now.Add(-rl.window)
-	h := rl.hits[key]
+
+	h, exists := rl.hits[key]
+	if !exists && len(rl.hits) >= rateLimiterMaxKeys {
+		rl.sweepLocked(cutoff)
+		if len(rl.hits) >= rateLimiterMaxKeys {
+			for k := range rl.hits {
+				delete(rl.hits, k)
+				break
+			}
+		}
+	}
+
 	out := h[:0]
-	for _, t := range h {
-		if t.After(cutoff) {
-			out = append(out, t)
+	for _, ts := range h {
+		if ts > cutoff {
+			out = append(out, ts)
 		}
 	}
 	if len(out) >= rl.max {
 		rl.hits[key] = out
 		return false
 	}
-	out = append(out, now)
-	rl.hits[key] = out
-	// Cheap gc: if the map gets large, drop oldest.
-	if len(rl.hits) > 4096 {
-		for k, v := range rl.hits {
-			if len(v) == 0 || v[len(v)-1].Before(cutoff) {
-				delete(rl.hits, k)
-			}
+	rl.hits[key] = append(out, now)
+	return true
+}
+
+func (rl *rateLimiter) sweep(now int64) {
+	rl.mu.Lock()
+	rl.sweepLocked(now - int64(rl.window))
+	rl.mu.Unlock()
+}
+
+func (rl *rateLimiter) sweepLocked(cutoff int64) {
+	for k, v := range rl.hits {
+		if len(v) == 0 || v[len(v)-1] <= cutoff {
+			delete(rl.hits, k)
 		}
 	}
-	return true
 }

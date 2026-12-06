@@ -1,19 +1,23 @@
 package server
 
-import "fmt"
+import (
+	"fmt"
+	"strconv"
+)
 
-// humanBytes formats byte counts as B / KB / MB / GB / TB with one decimal.
-// Uses 1024 base (binary). Empty string for zero — keeps the device table tidy.
+var byteUnits = [...]string{"KB", "MB", "GB", "TB", "PB"}
+
+// humanBytes formats byte counts in base-1024 units, returning "" for zero.
 func humanBytes(n uint64) string {
 	if n == 0 {
 		return ""
 	}
 	const k = 1024
 	if n < k {
-		return fmt.Sprintf("%d B", n)
+		return strconv.FormatUint(n, 10) + " B"
 	}
 	v := float64(n)
-	for _, unit := range []string{"KB", "MB", "GB", "TB", "PB"} {
+	for _, unit := range byteUnits {
 		v /= k
 		if v < k {
 			if v >= 100 {

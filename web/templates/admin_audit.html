@@ -19,22 +19,22 @@
         </div>
       </div>
       <div style="display:flex; gap:8px;">
-        <a href="/admin/export/audit.csv?actor={{.Filter.Actor}}&action={{.Filter.Action}}&target={{.Filter.Target}}&q={{.Filter.Q}}&since={{.Filter.Since}}&until={{.Filter.Until}}" class="btn outline small" style="width:auto;">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <a href="/admin/export/audit.csv?actor={{.Filter.Actor}}&action={{.Filter.Action}}&target={{.Filter.Target}}&q={{.Filter.Q}}&since={{.Filter.Since}}&until={{.Filter.Until}}" class="btn outline small">
+          {{template "icon-download"}}
           导出 CSV
         </a>
-        <a href="/admin/health" target="_blank" class="btn outline small" style="width:auto;">查看 /health JSON</a>
+        <a href="/admin/health" target="_blank" class="btn outline small">查看 /health JSON</a>
       </div>
     </div>
 
     {{if .ActionTotals}}
     <section class="admin-card">
-      <h2 style="margin-top:0; font-size:14px;">动作频次{{if or .Filter.Since .Filter.Until}}（按日期范围过滤后）{{end}}</h2>
+      <h2 style="font-size:14px;">动作频次{{if or .Filter.Since .Filter.Until}}（按日期范围过滤后）{{end}}</h2>
       <div style="display:flex; flex-wrap:wrap; gap:6px;">
         {{range .ActionTotals}}
         <a href="/admin/audit?action={{.Action}}{{if $.Filter.Since}}&since={{$.Filter.Since}}{{end}}{{if $.Filter.Until}}&until={{$.Filter.Until}}{{end}}"
-           class="pill active" style="text-decoration:none;" title="点击 → 仅显示 {{.Action}}">
-          <code style="background:transparent;">{{.Action}}</code>
+           class="pill active" title="点击 → 仅显示 {{.Action}}">
+          <code>{{.Action}}</code>
           <strong>{{.Count}}</strong>
         </a>
         {{end}}

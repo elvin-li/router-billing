@@ -7,20 +7,16 @@
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body class="portal">
-  <header class="portal-hero" style="max-width:680px;">
-    <div class="logo">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
-      </svg>
-    </div>
+  <header class="portal-hero portal-wide">
+    <div class="logo">{{template "icon-lock"}}</div>
     <div style="flex:1;">
       <h1>二步验证</h1>
       <p class="sub">{{.User.Phone}} · 强化登录安全</p>
     </div>
-    <a href="/user/me" class="btn outline small" style="width:auto;">返回</a>
+    <a href="/user/me" class="btn outline small">返回</a>
   </header>
 
-  <main class="portal-main" style="max-width:680px;">
+  <main style="max-width:680px;">
     {{if .Err}}<div class="flash err">{{.Err}}</div>{{end}}
     {{if eq .OK "2fa_enabled"}}<div class="flash ok">二步验证已开启 ✓ 下次登录时需要输入认证 App 验证码</div>{{end}}
     {{if eq .OK "2fa_disabled"}}<div class="flash ok">二步验证已关闭</div>{{end}}
@@ -59,7 +55,7 @@
           <form method="post" action="/user/2fa/regenerate-codes"
                 onsubmit="return confirm('重新生成 10 个备用码？旧的 {{.BackupRemaining}} 个未使用的码会立即失效。')">
             {{template "csrf" .}}
-            <button class="btn outline small" type="submit" style="width:auto;">重新生成备用码</button>
+            <button class="btn outline small" type="submit">重新生成备用码</button>
           </form>
         </div>
 
@@ -80,7 +76,7 @@
                 <td style="color:var(--text-soft);">{{.LastSeen}}</td>
                 <td style="color:var(--text-soft);">{{if .IsExpired}}{{.ExpiresAt}}{{else}}还有 {{.ExpiresInD}} 天{{end}}</td>
                 <td class="row-actions">
-                  <form method="post" action="/user/2fa/trusted-devices/revoke" style="display:inline;">
+                  <form method="post" action="/user/2fa/trusted-devices/revoke">
                     {{template "csrf" $}}
                     <input type="hidden" name="device_id" value="{{.ID}}">
                     <button class="btn outline tiny" type="submit">移除</button>
@@ -94,7 +90,7 @@
                 onsubmit="return confirm('移除所有受信任的设备？所有这些浏览器下次登录都需要重新输入验证码。')"
                 style="margin-top:10px;">
             {{template "csrf" .}}
-            <button class="btn outline small" type="submit" style="width:auto;">全部移除</button>
+            <button class="btn outline small" type="submit">全部移除</button>
           </form>
         </div>
         {{end}}
@@ -103,7 +99,7 @@
               onsubmit="return confirm('关闭二步验证？关闭后只用密码即可登录，安全性会降低。')">
           {{template "csrf" .}}
           <h3 style="margin-bottom:6px;">关闭二步验证</h3>
-          <p class="hint" style="font-size:12px; color:var(--text-soft); margin-top:0;">
+          <p class="hint" style="font-size:12px;">
             需要同时输入当前密码和当前的 6 位验证码以确认是本人操作。
           </p>
           <div class="field">
@@ -142,7 +138,7 @@
         </form>
         <form method="post" action="/user/2fa/begin" style="margin-top:10px;">
           {{template "csrf" .}}
-          <button class="btn outline small" type="submit" style="width:auto;">重新生成密钥</button>
+          <button class="btn outline small" type="submit">重新生成密钥</button>
         </form>
       {{else}}
         <p style="color:var(--text-soft); margin:6px 0 16px;">

@@ -115,10 +115,9 @@ func main() {
 	go tracker.Run(ctx)
 
 	// Walled garden: resolve and inject configured domains so unpaid users can
-	// reach payment infrastructure without being whitelisted first.
-	// Currently nftables-only — the IP-set side needs daddr matching that
-	// the iptables/ipset backend doesn't manage. Type-assert and skip
-	// gracefully on the iptables backend.
+	// reach payment infrastructure without being allowlisted first.
+	// Supported only by the nftables backend (requires daddr IP-set matching);
+	// skipped on iptables.
 	if len(cfg.WalledGarden.Domains) > 0 {
 		if nftMgr, ok := fw.(*firewall.Manager); ok {
 			wg := &walledgarden.Resolver{
@@ -171,8 +170,8 @@ func main() {
 	log.Printf("router-billing exited cleanly")
 }
 
-// runGenHash reads a single line from stdin (no echo if TTY) and prints a
-// bcrypt hash suitable for paste into admins[].password_hash.
+// runGenHash reads a password line from stdin and prints its bcrypt hash
+// for admins[].password_hash.
 func runGenHash() {
 	fmt.Print("password: ")
 	scanner := bufio.NewScanner(os.Stdin)

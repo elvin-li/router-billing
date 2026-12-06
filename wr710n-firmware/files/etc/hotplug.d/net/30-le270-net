@@ -1,0 +1,10 @@
+#!/bin/sh
+# Auto-bind wan_4g when a USB network interface appears.
+
+if [ "$ACTION" = "add" ] && [ -n "$INTERFACE" ]; then
+	. /lib/le270.sh
+	if is_usb_netdev "$INTERFACE"; then
+		logger -t le270 "USB net interface '$INTERFACE' added, triggering le270-dial.sh"
+		(sleep 1 && /usr/sbin/le270-dial.sh) &
+	fi
+fi

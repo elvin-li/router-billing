@@ -3,22 +3,18 @@ package server
 import (
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
-// GET /admin/sessions — list all live sessions (admin + user) and let admin
-// revoke individual ones or all-other-admin in one click ("I lost my laptop").
+// handleAdminSessions renders GET /admin/sessions with all active admin and user sessions.
 func (a *App) handleAdminSessions(w http.ResponseWriter, r *http.Request) {
 	list, err := a.DB.ListActiveSessions(r.Context(), 500)
 	if err != nil {
 		http.Error(w, "db", http.StatusInternalServerError)
 		return
 	}
-	// Mark which row matches the requesting browser's cookie.
-	myTok := ""
-	if c, err := r.Cookie(adminCookieName); err == nil {
-		myTok = c.Value
-	}
+	myTok := cookieValue(r, adminCookieName)
 	for i := range list {
 		if list[i].Token == myTok {
 			list[i].IsCurrent = true
@@ -32,7 +28,7 @@ func (a *App) handleAdminSessions(w http.ResponseWriter, r *http.Request) {
 	}))
 }
 
-// POST /admin/sessions/revoke  {token}
+// handleAdminSessionRevoke revokes a single session by token (POST /admin/sessions/revoke).
 func (a *App) handleAdminSessionRevoke(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/sessions", http.StatusSeeOther)
@@ -56,23 +52,13 @@ func (a *App) handleAdminSessionRevoke(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin/sessions?ok=1", http.StatusSeeOther)
 }
 
-// POST /admin/sessions/panic — emergency response: signs out every admin
-// session except the requesting one AND every user session everywhere.
-// Use after a confirmed breach. Each user has to re-authenticate (with
-// 2FA if enrolled). The calling admin keeps working uninterrupted.
-//
-// Audited as "panic_logout" with the killed-counts in the detail so the
-// reviewing team can see "we kicked 47 user sessions and 3 admin sessions
-// at 2026-05-19 14:32".
+// handleAdminSessionPanic revokes every user session and every admin session except the caller's.
 func (a *App) handleAdminSessionPanic(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/sessions", http.StatusSeeOther)
 		return
 	}
-	keep := ""
-	if c, err := r.Cookie(adminCookieName); err == nil {
-		keep = c.Value
-	}
+	keep := cookieValue(r, adminCookieName)
 	if keep == "" {
 		http.Redirect(w, r, "/admin/sessions?err=internal", http.StatusSeeOther)
 		return
@@ -90,23 +76,18 @@ func (a *App) handleAdminSessionPanic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.DB.Audit(r.Context(), "admin", "panic_logout", "",
-		"admin_killed="+mustItoa(adminKilled)+" user_killed="+mustItoa(userKilled)+" ip="+clientIP(r))
+		"admin_killed="+strconv.FormatInt(adminKilled, 10)+" user_killed="+strconv.FormatInt(userKilled, 10)+" ip="+clientIP(r))
 	http.Redirect(w, r, "/admin/sessions?ok=panic", http.StatusSeeOther)
 }
 
-// POST /admin/sessions/revoke-all-admin — kills every admin session except
-// the requesting one. The classic "I lost my laptop" panic button.
+// handleAdminSessionRevokeAllAdmin revokes every admin session except the caller's.
 func (a *App) handleAdminSessionRevokeAllAdmin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/sessions", http.StatusSeeOther)
 		return
 	}
-	keep := ""
-	if c, err := r.Cookie(adminCookieName); err == nil {
-		keep = c.Value
-	}
+	keep := cookieValue(r, adminCookieName)
 	if keep == "" {
-		// Shouldn't happen — requireAdmin already validated the session.
 		http.Redirect(w, r, "/admin/sessions?err=internal", http.StatusSeeOther)
 		return
 	}
@@ -117,34 +98,13 @@ func (a *App) handleAdminSessionRevokeAllAdmin(w http.ResponseWriter, r *http.Re
 		return
 	}
 	a.DB.Audit(r.Context(), "admin", "session_revoke_all_admin", "",
-		mustItoa(n)+" sessions killed; ip="+clientIP(r))
+		strconv.FormatInt(n, 10)+" sessions killed; ip="+clientIP(r))
 	http.Redirect(w, r, "/admin/sessions?ok=1", http.StatusSeeOther)
 }
 
-// maskTok shows just the first/last 4 chars of a 64-char token so the audit
-// log is useful but doesn't leak the full secret.
 func maskTok(t string) string {
 	if len(t) < 12 {
 		return "***"
 	}
 	return t[:4] + "..." + t[len(t)-4:]
-}
-
-func mustItoa(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	var b []byte
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	if neg {
-		b = append([]byte{'-'}, b...)
-	}
-	return string(b)
 }

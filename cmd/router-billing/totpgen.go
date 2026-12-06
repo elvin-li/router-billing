@@ -66,8 +66,9 @@ func printASCIIQR(payload string) error {
 		return code.Black(x, y)
 	}
 	// 2 rows per character using upper/lower half blocks.
+	line := make([]rune, 0, size+2*pad)
 	for y := -pad; y < size+pad; y += 2 {
-		var line []rune
+		line = line[:0]
 		for x := -pad; x < size+pad; x++ {
 			top, bot := get(x, y), get(x, y+1)
 			switch {

@@ -1,13 +1,8 @@
 #!/bin/sh
-# 第一次启动时建立 SSID（v0.9 模型）：
-#   FREE_SSID         「熟人 + 管理 WiFi」WPA2 加密，跟 lan 同网段
-#                     FREE_KEY 必须 ≥ 8 字符。install.sh 没给的话会自动生成
-#                     并写到 /etc/router-billing/wifi-keys.txt (0600)。
-#                     若空字符串则保持开放（**不推荐** — 任何人都能进管理后台）。
-#   PAID_SSID         开放，独立 paid 区域，受 MAC 白名单（扫码付费走这个）
-#   PAID_SECURE_SSID  WPA2，同样 paid 区域，受相同 MAC 白名单（VIP 通道）
-#                     PAID_SECURE_KEY 必须 ≥ 8 字符；空字符串则跳过创建。
-# 跑完后 OpenWrt 会自动删除本文件。
+# 初始化计费网络、防火墙与无线 SSID：
+#   FREE_SSID         WPA2 加密（FREE_KEY ≥ 8 位；为空则开放），接入 lan 网段
+#   PAID_SSID         开放认证，独立 paid 区域，受 MAC 白名单控制（客户端隔离）
+#   PAID_SECURE_SSID  WPA2 加密（PAID_SECURE_KEY ≥ 8 位时创建），共用 paid 区域与白名单
 
 set -e
 
@@ -20,8 +15,7 @@ PAID_KEY="${PAID_KEY:-}"
 PAID_SECURE_SSID="${PAID_SECURE_SSID:-Paid_Secure_WiFi}"
 PAID_SECURE_KEY="${PAID_SECURE_KEY:-}"
 
-# Warn loudly if Free SSID is still open — that means anyone who walks past
-# can also reach /admin (port 8080) on the LAN.
+# FREE_KEY 为空时告警：开放的 Free_WiFi 允许任意客户端接入 LAN 访问 /admin。
 if [ -z "${FREE_KEY}" ]; then
     cat >&2 <<'WARN'
 [router-billing] !! FREE_KEY 未设置 — Free_WiFi 将保持开放。
@@ -31,136 +25,184 @@ WARN
 fi
 
 PAID_SUBNET="${PAID_SUBNET:-192.168.5}"
+NL='
+'
+UCI_CMDS=""
 
 log() { echo "[router-billing/uci-defaults] $*"; }
+emit() { UCI_CMDS="${UCI_CMDS}$1${NL}"; }
+
+NETWORK_CFG="$(uci -q show network 2>/dev/null || true)"
+DHCP_CFG="$(uci -q show dhcp 2>/dev/null || true)"
+WIRELESS_CFG="$(uci -q show wireless 2>/dev/null || true)"
+FIREWALL_CFG="$(uci -q show firewall 2>/dev/null || true)"
 
 # ---- 1. 收费侧 network: br-paid + 192.168.5.1/24 ----
-if ! uci -q get network.paid >/dev/null; then
-    log "添加 network.paid (${PAID_SUBNET}.1/24)"
-    uci set  network.paid='interface'
-    uci set  network.paid.proto='static'
-    uci set  network.paid.device='br-paid'
-    uci set  network.paid.ipaddr="${PAID_SUBNET}.1"
-    uci set  network.paid.netmask='255.255.255.0'
-fi
+case "${NL}${NETWORK_CFG}${NL}" in
+    *"${NL}network.paid="*) ;;
+    *)
+        log "添加 network.paid (${PAID_SUBNET}.1/24)"
+        emit "set network.paid='interface'"
+        emit "set network.paid.proto='static'"
+        emit "set network.paid.device='br-paid'"
+        emit "set network.paid.ipaddr='${PAID_SUBNET}.1'"
+        emit "set network.paid.netmask='255.255.255.0'"
+        ;;
+esac
 
-if ! uci -q show network | grep -q "name='br-paid'"; then
-    log "添加 device br-paid"
-    uci add  network device >/dev/null
-    uci set  network.@device[-1].type='bridge'
-    uci set  network.@device[-1].name='br-paid'
-fi
+case "$NETWORK_CFG" in
+    *"name='br-paid'"*) ;;
+    *)
+        log "添加 device br-paid"
+        emit "add network device"
+        emit "set network.@device[-1].type='bridge'"
+        emit "set network.@device[-1].name='br-paid'"
+        ;;
+esac
 
 # ---- 2. dhcp ----
-if ! uci -q get dhcp.paid >/dev/null; then
-    log "添加 dhcp.paid"
-    uci set  dhcp.paid='dhcp'
-    uci set  dhcp.paid.interface='paid'
-    uci set  dhcp.paid.start='100'
-    uci set  dhcp.paid.limit='150'
-    uci set  dhcp.paid.leasetime='2h'
-fi
+case "${NL}${DHCP_CFG}${NL}" in
+    *"${NL}dhcp.paid="*) ;;
+    *)
+        log "添加 dhcp.paid"
+        emit "set dhcp.paid='dhcp'"
+        emit "set dhcp.paid.interface='paid'"
+        emit "set dhcp.paid.start='100'"
+        emit "set dhcp.paid.limit='150'"
+        emit "set dhcp.paid.leasetime='2h'"
+        ;;
+esac
 
 # ---- 3. 无线接口 ----
-WIFI_DEV=$(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-device$/\1/p" | head -n1)
+WIFI_DEV=""
+while IFS= read -r line; do
+    case "$line" in
+        wireless.*=wifi-device)
+            s="${line#wireless.}"
+            s="${s%=wifi-device}"
+            case "$s" in
+                *.*) ;;
+                *) WIFI_DEV="$s"; break ;;
+            esac
+            ;;
+    esac
+done <<EOF
+$WIRELESS_CFG
+EOF
+
+SECURE_STATUS="(未启用)"
 if [ -z "$WIFI_DEV" ]; then
     log "警告：没找到 wifi-device，跳过 SSID 配置（请先在 LuCI 启用无线）"
 else
-    uci set wireless.${WIFI_DEV}.disabled='0'
+    emit "set wireless.${WIFI_DEV}.disabled='0'"
 
     add_ssid() {
-        local name="$1" net="$2" key="$3" iface="$4"
-        if uci -q show wireless | grep -q "ssid='${name}'"; then
-            log "SSID ${name} 已存在，跳过"
-            return
-        fi
-        log "添加 SSID ${name} 到 ${WIFI_DEV} (network=${net})"
-        uci add wireless wifi-iface >/dev/null
-        uci set wireless.@wifi-iface[-1].device="${WIFI_DEV}"
-        uci set wireless.@wifi-iface[-1].network="${net}"
-        uci set wireless.@wifi-iface[-1].mode='ap'
-        uci set wireless.@wifi-iface[-1].ssid="${name}"
-        uci set wireless.@wifi-iface[-1].ifname="${iface}"
-        if [ -n "${key}" ]; then
-            if [ ${#key} -lt 8 ]; then
-                log "  ${name} 的密码 < 8 字符，跳过加密配置"
-                uci set wireless.@wifi-iface[-1].encryption='none'
-            else
-                uci set wireless.@wifi-iface[-1].encryption='psk2'
-                uci set wireless.@wifi-iface[-1].key="${key}"
-            fi
+        local name="$1" net="$2" key="$3" iface="$4" isolate="${5:-0}"
+        case "$WIRELESS_CFG" in
+            *"ssid='${name}'"*)
+                log "SSID ${name} 已存在，跳过"
+                return
+                ;;
+        esac
+        log "添加 SSID ${name} 到 ${WIFI_DEV} (network=${net}, isolate=${isolate})"
+        emit "add wireless wifi-iface"
+        emit "set wireless.@wifi-iface[-1].device='${WIFI_DEV}'"
+        emit "set wireless.@wifi-iface[-1].network='${net}'"
+        emit "set wireless.@wifi-iface[-1].mode='ap'"
+        emit "set wireless.@wifi-iface[-1].ssid='${name}'"
+        emit "set wireless.@wifi-iface[-1].ifname='${iface}'"
+        if [ "${#key}" -ge 8 ]; then
+            emit "set wireless.@wifi-iface[-1].encryption='psk2'"
+            emit "set wireless.@wifi-iface[-1].key='${key}'"
         else
-            uci set wireless.@wifi-iface[-1].encryption='none'
+            [ -n "${key}" ] && log "  ${name} 的密码 < 8 字符，跳过加密配置"
+            emit "set wireless.@wifi-iface[-1].encryption='none'"
         fi
-        uci set wireless.@wifi-iface[-1].isolate='0'
+        emit "set wireless.@wifi-iface[-1].isolate='${isolate}'"
+        WIRELESS_CFG="${WIRELESS_CFG}${NL}ssid='${name}'"
     }
 
-    add_ssid "${FREE_SSID}"        "lan"  "${FREE_KEY}"        "wl-free"
-    add_ssid "${PAID_SSID}"        "paid" "${PAID_KEY}"        "wl-paid"
-    if [ -n "${PAID_SECURE_KEY}" ] && [ ${#PAID_SECURE_KEY} -ge 8 ]; then
-        add_ssid "${PAID_SECURE_SSID}" "paid" "${PAID_SECURE_KEY}" "wl-paidsec"
+    add_ssid "${FREE_SSID}" "lan"  "${FREE_KEY}" "wl-free" "0"
+    add_ssid "${PAID_SSID}" "paid" "${PAID_KEY}" "wl-paid" "1"
+    if [ "${#PAID_SECURE_KEY}" -ge 8 ]; then
+        add_ssid "${PAID_SECURE_SSID}" "paid" "${PAID_SECURE_KEY}" "wl-paidsec" "1"
+        SECURE_STATUS="${PAID_SECURE_SSID}"
     else
         log "未设置 PAID_SECURE_KEY (≥8 字符)，跳过加密收费 SSID"
-        log "  事后想加：export PAID_SECURE_KEY=xxxxxx && sh /usr/share/router-billing/setup-secure-ssid.sh"
+        log "  按需启用：export PAID_SECURE_KEY=xxxxxx && sh /usr/share/router-billing/setup-secure-ssid.sh"
     fi
 fi
 
 # ---- 4. fw4 区域 paid + 转发 paid -> wan ----
-if ! uci -q show firewall | grep -q "name='paid'"; then
-    log "添加 firewall.zone paid"
-    uci add  firewall zone >/dev/null
-    uci set  firewall.@zone[-1].name='paid'
-    uci set  firewall.@zone[-1].input='ACCEPT'
-    uci set  firewall.@zone[-1].output='ACCEPT'
-    uci set  firewall.@zone[-1].forward='REJECT'
-    uci set  firewall.@zone[-1].masq='1'
-    uci add_list firewall.@zone[-1].network='paid'
-fi
+case "$FIREWALL_CFG" in
+    *"name='paid'"*) ;;
+    *)
+        log "添加 firewall.zone paid"
+        emit "add firewall zone"
+        emit "set firewall.@zone[-1].name='paid'"
+        emit "set firewall.@zone[-1].input='REJECT'"
+        emit "set firewall.@zone[-1].output='ACCEPT'"
+        emit "set firewall.@zone[-1].forward='REJECT'"
+        emit "add_list firewall.@zone[-1].network='paid'"
+        ;;
+esac
 
-if ! uci -q show firewall | grep -q "name='paid-to-wan'"; then
-    log "添加 firewall.forwarding paid -> wan"
-    uci add  firewall forwarding >/dev/null
-    uci set  firewall.@forwarding[-1].name='paid-to-wan'
-    uci set  firewall.@forwarding[-1].src='paid'
-    uci set  firewall.@forwarding[-1].dest='wan'
-fi
+case "$FIREWALL_CFG" in
+    *"name='paid-to-wan'"*) ;;
+    *)
+        log "添加 firewall.forwarding paid -> wan"
+        emit "add firewall forwarding"
+        emit "set firewall.@forwarding[-1].name='paid-to-wan'"
+        emit "set firewall.@forwarding[-1].src='paid'"
+        emit "set firewall.@forwarding[-1].dest='wan'"
+        ;;
+esac
 
 add_paid_rule() {
     local name="$1" proto="$2" dport="$3" src_port="$4"
-    if uci -q show firewall | grep -q "name='${name}'"; then return; fi
+    case "$FIREWALL_CFG" in
+        *"name='${name}'"*) return ;;
+    esac
     log "添加 firewall.rule ${name}"
-    uci add  firewall rule >/dev/null
-    uci set  firewall.@rule[-1].name="${name}"
-    uci set  firewall.@rule[-1].src='paid'
-    uci set  firewall.@rule[-1].proto="${proto}"
-    [ -n "${src_port}" ] && uci set firewall.@rule[-1].src_port="${src_port}"
-    [ -n "${dport}"   ] && uci set firewall.@rule[-1].dest_port="${dport}"
-    uci set  firewall.@rule[-1].target='ACCEPT'
+    emit "add firewall rule"
+    emit "set firewall.@rule[-1].name='${name}'"
+    emit "set firewall.@rule[-1].src='paid'"
+    emit "set firewall.@rule[-1].proto='${proto}'"
+    [ -n "${src_port}" ] && emit "set firewall.@rule[-1].src_port='${src_port}'"
+    [ -n "${dport}" ] && emit "set firewall.@rule[-1].dest_port='${dport}'"
+    emit "set firewall.@rule[-1].target='ACCEPT'"
+    FIREWALL_CFG="${FIREWALL_CFG}${NL}name='${name}'"
 }
-add_paid_rule "Allow-DHCP-paid"   "udp"    "67"  "68"
-add_paid_rule "Allow-DNS-paid"    "tcpudp" "53"  ""
+add_paid_rule "Allow-DHCP-paid"   "udp"    "67"   "68"
+add_paid_rule "Allow-DNS-paid"    "tcpudp" "53"   ""
 add_paid_rule "Allow-Portal-paid" "tcp"    "8080" ""
 
-# ---- 5. firewall include：fw4 重载时重新应用我们的 nftables 表 ----
+# ---- 5. firewall include：fw4 重载时重新应用 nftables 表 ----
 INCLUDE_PATH='/usr/share/router-billing/firewall-billing.sh'
-if ! uci -q show firewall | grep -q "path='${INCLUDE_PATH}'"; then
-    log "添加 firewall include -> ${INCLUDE_PATH}"
-    uci add  firewall include >/dev/null
-    uci set  firewall.@include[-1].path="${INCLUDE_PATH}"
-    uci set  firewall.@include[-1].type='script'
-    uci set  firewall.@include[-1].fw4_compatible='1'
-    uci set  firewall.@include[-1].reload='1'
-fi
+case "$FIREWALL_CFG" in
+    *"path='${INCLUDE_PATH}'"*) ;;
+    *)
+        log "添加 firewall include -> ${INCLUDE_PATH}"
+        emit "add firewall include"
+        emit "set firewall.@include[-1].path='${INCLUDE_PATH}'"
+        emit "set firewall.@include[-1].type='script'"
+        emit "set firewall.@include[-1].fw4_compatible='1'"
+        ;;
+esac
 
-uci commit network
-uci commit wireless
-uci commit dhcp
-uci commit firewall
+emit "commit network"
+[ -n "$WIFI_DEV" ] && emit "commit wireless"
+emit "commit dhcp"
+emit "commit firewall"
+
+uci batch >/dev/null <<EOF
+$UCI_CMDS
+EOF
 
 log "重启网络栈..."
 /etc/init.d/network reload  >/dev/null 2>&1 || true
 /etc/init.d/firewall reload >/dev/null 2>&1 || true
 wifi reload                  >/dev/null 2>&1 || true
 
-log "完成。免费=${FREE_SSID}, 开放收费=${PAID_SSID}, 加密收费=${PAID_SECURE_SSID:-(未启用)}, 网段=${PAID_SUBNET}.1/24"
+log "完成。免费=${FREE_SSID}, 开放收费=${PAID_SSID}, 加密收费=${SECURE_STATUS}, 网段=${PAID_SUBNET}.1/24"
 exit 0

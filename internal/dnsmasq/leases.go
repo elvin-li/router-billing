@@ -1,26 +1,23 @@
-// Package dnsmasq parses OpenWrt's /tmp/dhcp.leases file so we can attach
-// hostnames to MACs we see on the paid network.
+// Package dnsmasq parses OpenWrt's /tmp/dhcp.leases file to map MAC addresses to hostnames.
 package dnsmasq
 
 import (
 	"bufio"
 	"os"
-	"strings"
 )
 
-// Lease is one DHCP lease entry.
+// Lease represents one DHCP lease entry.
 type Lease struct {
 	MAC      string // uppercase AA:BB:CC:DD:EE:FF
 	IP       string
 	Hostname string
 }
 
-// Default path on OpenWrt.
+// DefaultLeasesPath is the standard dnsmasq lease file path on OpenWrt.
 const DefaultLeasesPath = "/tmp/dhcp.leases"
 
-// LoadLeases reads dnsmasq's leases file.
-// Format: "<expire-epoch> <mac> <ip> <hostname> <client-id>"
-// Returns empty slice if the file doesn't exist.
+// LoadLeases parses a dnsmasq leases file ("<expire-epoch> <mac> <ip> <hostname> <client-id>").
+// Returns nil, nil if path does not exist.
 func LoadLeases(path string) ([]Lease, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -30,32 +27,88 @@ func LoadLeases(path string) ([]Lease, error) {
 		return nil, err
 	}
 	defer f.Close()
+
 	var out []Lease
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 4 {
+		macB, ipB, hostB, ok := parseLeaseLine(sc.Bytes())
+		if !ok {
 			continue
 		}
-		mac := strings.ToUpper(fields[1])
-		ip := fields[2]
-		host := fields[3]
-		if host == "*" {
-			host = ""
+		var host string
+		if !(len(hostB) == 1 && hostB[0] == '*') {
+			host = string(hostB)
 		}
-		out = append(out, Lease{MAC: mac, IP: ip, Hostname: host})
+		out = append(out, Lease{
+			MAC:      upperASCII(macB),
+			IP:       string(ipB),
+			Hostname: host,
+		})
 	}
 	return out, sc.Err()
 }
 
-// HostnameByMAC reads the leases file and returns a MAC→hostname map.
+// HostnameByMAC reads path and returns a map of uppercase MAC to non-empty hostname.
 func HostnameByMAC(path string) map[string]string {
-	leases, _ := LoadLeases(path)
-	m := make(map[string]string, len(leases))
-	for _, l := range leases {
-		if l.Hostname != "" {
-			m[l.MAC] = l.Hostname
+	m := make(map[string]string)
+	if path == "" {
+		return m
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return m
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		macB, _, hostB, ok := parseLeaseLine(sc.Bytes())
+		if !ok || len(hostB) == 0 || (len(hostB) == 1 && hostB[0] == '*') {
+			continue
 		}
+		m[upperASCII(macB)] = string(hostB)
 	}
 	return m
+}
+
+func parseLeaseLine(b []byte) (mac, ip, host []byte, ok bool) {
+	_, rest := nextByteField(b) // expire-epoch
+	if len(rest) == 0 {
+		return nil, nil, nil, false
+	}
+	mac, rest = nextByteField(rest)
+	ip, rest = nextByteField(rest)
+	host, _ = nextByteField(rest)
+	if len(mac) == 0 || len(ip) == 0 || len(host) == 0 {
+		return nil, nil, nil, false
+	}
+	return mac, ip, host, true
+}
+
+func nextByteField(b []byte) (field, rest []byte) {
+	i := 0
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r') {
+		i++
+	}
+	b = b[i:]
+	j := 0
+	for j < len(b) && b[j] != ' ' && b[j] != '\t' && b[j] != '\r' {
+		j++
+	}
+	return b[:j], b[j:]
+}
+
+func upperASCII(b []byte) string {
+	var stack [32]byte
+	buf := stack[:0]
+	if len(b) > len(stack) {
+		buf = make([]byte, 0, len(b))
+	}
+	for _, c := range b {
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		buf = append(buf, c)
+	}
+	return string(buf)
 }

@@ -1,0 +1,41 @@
+#!/bin/sh
+# First-boot UCI setup for TL-WR710N v1.1 + LE270 USB modem (8MB flash).
+
+uci batch >/dev/null <<'EOF'
+set system.@system[0].hostname='WR710N-4G'
+set system.@system[0].zonename='Asia/Shanghai'
+set system.@system[0].timezone='CST-8'
+commit system
+EOF
+
+# Add wan_4g to the 'wan' firewall zone.
+i=0
+while zone_name=$(uci -q get "firewall.@zone[$i].name"); do
+	if [ "$zone_name" = "wan" ]; then
+		case " $(uci -q get "firewall.@zone[$i].network") " in
+			*" wan_4g "*) ;;
+			*)
+				uci add_list "firewall.@zone[$i].network=wan_4g"
+				uci commit firewall
+				;;
+		esac
+		break
+	fi
+	i=$((i + 1))
+done
+
+# Guard chmod +x to prevent SquashFS -> OverlayFS copy-up on 8MB flash.
+for f in /usr/sbin/le270-dial.sh /usr/sbin/le270-watchdog.sh /usr/sbin/le270-status.sh \
+         /etc/init.d/le270-modem; do
+	[ -f "$f" ] && [ ! -x "$f" ] && chmod +x "$f"
+done
+
+/etc/init.d/le270-modem enable
+
+# Configure 2-minute watchdog cron job.
+mkdir -p /etc/crontabs
+grep -q 'le270-watchdog.sh' /etc/crontabs/root 2>/dev/null || \
+	echo '*/2 * * * * /usr/sbin/le270-watchdog.sh' >> /etc/crontabs/root
+/etc/init.d/cron enable
+
+exit 0

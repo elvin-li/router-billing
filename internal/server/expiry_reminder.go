@@ -4,22 +4,17 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"strconv"
 	"time"
+
+	"router-billing/internal/models"
 )
 
-// expiryReminderInterval is how often the background loop checks for
-// MACs needing a reminder. Hardcoded — adjusting the dedup window via
-// config is enough flexibility.
 const expiryReminderInterval = 1 * time.Hour
 
-// expiryReminderLoop sends one SMS per affected MAC owner per day when the
-// MAC's subscription expires soon. Runs forever; cancel by ctx.
-//
-// We poll every hour rather than scheduling a per-MAC timer because the
-// set of "expiring soon" MACs is small (capped at 200 in the DB query) and
-// the cron-like cadence is easier to reason about than a forest of timers.
+// expiryReminderLoop checks hourly for soon-to-expire MACs and sends daily SMS reminders.
 func (a *App) expiryReminderLoop(ctx context.Context) {
-	if a.SMS == nil || !a.SMS.Available() {
+	if !a.smsAvailable() {
 		log.Printf("expiry reminder: SMS not configured, skipping background loop")
 		return
 	}
@@ -29,7 +24,6 @@ func (a *App) expiryReminderLoop(ctx context.Context) {
 	}
 	t := time.NewTicker(expiryReminderInterval)
 	defer t.Stop()
-	// Run once on boot so a freshly-deployed instance doesn't wait an hour.
 	a.sendExpiryReminders(ctx)
 	for {
 		select {
@@ -41,9 +35,8 @@ func (a *App) expiryReminderLoop(ctx context.Context) {
 	}
 }
 
-// sendExpiryReminders does one pass — find eligible MACs, look up each
-// owner's phone, send SMS, audit. Returns the (sent, skipped, errored)
-// counts so tests can assert behavior without poking the SMS provider.
+// sendExpiryReminders sends SMS reminders to owners of eligible soon-to-expire MACs
+// and returns (sent, skipped, errored) counts.
 func (a *App) sendExpiryReminders(ctx context.Context) (sent, skipped, errored int) {
 	days := a.Cfg.SMS.ExpiryReminderWindowDays()
 	macs, err := a.DB.ListExpiringMACsWithoutRecentReminder(ctx, days)
@@ -51,28 +44,36 @@ func (a *App) sendExpiryReminders(ctx context.Context) (sent, skipped, errored i
 		log.Printf("expiry reminder list: %v", err)
 		return 0, 0, 0
 	}
+	if len(macs) == 0 {
+		return 0, 0, 0
+	}
+	userCache := make(map[int64]*models.User)
+	provider := a.smsProviderName()
 	for _, m := range macs {
 		if m.UserID == nil {
 			skipped++
 			continue
 		}
-		user, err := a.DB.GetUser(ctx, *m.UserID)
-		if err != nil || user == nil || user.Suspended {
+		uid := *m.UserID
+		user, cached := userCache[uid]
+		if !cached {
+			user, _ = a.DB.GetUser(ctx, uid)
+			userCache[uid] = user
+		}
+		if user == nil || user.Suspended {
 			skipped++
 			continue
 		}
 		body := formatExpiryReminderBody(m.Mac, m.Label, m.ExpiresAt)
 		if err := a.SendSMS(ctx, user.Phone, body); err != nil {
-			log.Printf("expiry reminder %s → %s: %v", m.Mac, user.Phone, err)
+			log.Printf("expiry reminder %s -> %s: %v", m.Mac, user.Phone, err)
 			errored++
 			a.DB.Audit(ctx, "system", "expiry_reminder_failed", m.Mac,
 				"phone="+user.Phone+" err="+err.Error())
 			continue
 		}
-		// Audit BEFORE deciding "sent" so the de-dup query (last 22h) finds
-		// this row on the next pass.
 		a.DB.Audit(ctx, "system", "expiry_reminder", m.Mac,
-			"phone="+user.Phone+" provider="+a.SMS.Name())
+			"phone="+user.Phone+" provider="+provider)
 		sent++
 	}
 	if sent+errored > 0 {
@@ -81,34 +82,26 @@ func (a *App) sendExpiryReminders(ctx context.Context) (sent, skipped, errored i
 	return sent, skipped, errored
 }
 
-// POST /admin/sms-log/expiry-reminders
-//
-// Manual trigger for the expiry-reminder pass. Same DB query + same audit
-// shape as the background loop — so manually-triggered sends are still
-// deduplicated against the background ones via the 22h audit window. The
-// admin sees a flash with sent/skipped/errored counts.
+// handleAdminExpiryReminderTrigger runs an immediate expiry-reminder pass (POST /admin/sms-log/expiry-reminders).
 func (a *App) handleAdminExpiryReminderTrigger(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/sms-log", http.StatusSeeOther)
 		return
 	}
-	if a.SMS == nil || !a.SMS.Available() {
+	if !a.smsAvailable() {
 		http.Redirect(w, r, "/admin/sms-log?err=sms_disabled", http.StatusSeeOther)
 		return
 	}
 	sent, skipped, errored := a.sendExpiryReminders(r.Context())
+	sentS, skippedS, erroredS := strconv.Itoa(sent), strconv.Itoa(skipped), strconv.Itoa(errored)
 	a.DB.Audit(r.Context(), "admin", "expiry_reminder_pass", "",
-		"sent="+itoaSmall(sent)+" skipped="+itoaSmall(skipped)+" errored="+itoaSmall(errored)+
-			" ip="+clientIP(r))
-	loc := "/admin/sms-log?ok=reminders&sent=" + itoaSmall(sent) +
-		"&skipped=" + itoaSmall(skipped) + "&errored=" + itoaSmall(errored)
+		"sent="+sentS+" skipped="+skippedS+" errored="+erroredS+" ip="+clientIP(r))
+	loc := "/admin/sms-log?ok=reminders&sent=" + sentS + "&skipped=" + skippedS + "&errored=" + erroredS
 	http.Redirect(w, r, loc, http.StatusSeeOther)
 }
 
-// formatExpiryReminderBody builds the SMS body. Kept as a pure function so
-// it can be unit-tested without spinning up the whole App.
 func formatExpiryReminderBody(mac, label string, expiresAt time.Time) string {
-	days := int(time.Until(expiresAt).Hours() / 24)
+	days := int(time.Until(expiresAt) / (24 * time.Hour))
 	if days < 1 {
 		days = 1
 	}
@@ -117,6 +110,6 @@ func formatExpiryReminderBody(mac, label string, expiresAt time.Time) string {
 		target = label + " (" + mac + ")"
 	}
 	return "【router-billing】您的设备 " + target +
-		" 套餐还有 " + itoaSmall(days) + " 天到期（" +
+		" 套餐还有 " + strconv.Itoa(days) + " 天到期（" +
 		expiresAt.Local().Format("01-02") + "）。请及时续费。"
 }

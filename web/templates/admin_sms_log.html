@@ -27,7 +27,7 @@
 
     {{if .Available}}
     <section class="admin-card">
-      <h2 style="margin-top:0;">每日运营日报</h2>
+      <h2>每日运营日报</h2>
       <p class="desc">
         配 <code>sms.admin_digest_hour</code>（1..24 UTC 小时）+
         <code>sms.admin_login_alert_phone</code> 后，每天定时发送一条
@@ -41,7 +41,7 @@
     </section>
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">套餐到期提醒</h2>
+      <h2>套餐到期提醒</h2>
       <p class="desc">
         后台每小时会自动给 {{.WindowDays}} 天内到期的 MAC 用户发送一条提醒短信
         （每个 MAC 22 小时内只发一次）。
@@ -55,7 +55,7 @@
     </section>
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">发送测试短信</h2>
+      <h2>发送测试短信</h2>
       <p class="desc">用来验证签名 / 模板 / 网络可达。每次发送会写入审计日志（成功 + 失败都记）。</p>
       <form method="post" action="/admin/sms-log/test" class="form-grid">
         {{template "csrf" .}}
@@ -94,7 +94,7 @@
             <tr>
               <td style="color:var(--text-soft);">{{formatTime .At}}</td>
               <td class="mono">{{.Phone}}</td>
-              <td class="mono small">{{.Message}}</td>
+              <td class="mono">{{.Message}}</td>
             </tr>
             {{else}}
             <tr><td colspan="3" class="empty-state">还没发过短信</td></tr>
@@ -125,18 +125,18 @@
           <input type="checkbox" name="only_failed" value="1" {{if .OnlyFailed}}checked{{end}}>
           仅显示失败
         </label>
-        <button class="btn outline small" type="submit" style="width:auto;">筛选</button>
-        {{if or .PhoneFilter .OnlyFailed .Since .Until}}<a href="/admin/sms-log" class="btn ghost small" style="width:auto;">重置</a>{{end}}
+        <button class="btn outline small" type="submit">筛选</button>
+        {{if or .PhoneFilter .OnlyFailed .Since .Until}}<a href="/admin/sms-log" class="btn ghost small">重置</a>{{end}}
       </form>
       {{if eq .OK "sms_log_trim"}}<div class="flash ok">sms_log 已立即裁剪 ✓</div>{{end}}
       <div style="display:flex; gap:8px; margin-bottom:10px;">
         <form method="post" action="/admin/maintenance/sms-log-trim" style="margin:0;"
               onsubmit="return confirm('立即裁剪 sms_log，保留最新的 N 条？');">
           {{template "csrf" .}}
-          <button class="btn outline tiny" type="submit" style="width:auto;">立即裁剪</button>
+          <button class="btn outline tiny" type="submit">立即裁剪</button>
         </form>
         <a href="/admin/export/sms-log.csv?phone={{.PhoneFilter}}&only_failed={{if .OnlyFailed}}1{{end}}&since={{.Since}}&until={{.Until}}"
-           class="btn outline tiny" style="width:auto;" title="按当前筛选导出">导出 CSV</a>
+           class="btn outline tiny" title="按当前筛选导出">导出 CSV</a>
       </div>
       <div class="table-wrap">
         <table class="data">
@@ -147,7 +147,7 @@
               <td style="color:var(--text-soft); white-space:nowrap;">{{formatTime .SentAt}}</td>
               <td><code>{{.Provider}}</code></td>
               <td class="mono">{{.Phone}}</td>
-              <td class="mono small">{{.Message}}</td>
+              <td class="mono">{{.Message}}</td>
               <td>
                 {{if .Success}}<span class="pill paid">OK</span>
                 {{else}}<span class="pill failed" title="{{.ErrorMsg}}">FAIL</span>{{end}}

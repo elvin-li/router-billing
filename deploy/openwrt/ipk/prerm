@@ -1,5 +1,6 @@
 #!/bin/sh
 # opkg pre-removal hook.
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
 set -e
 
 /etc/init.d/router-billing stop 2>/dev/null || true

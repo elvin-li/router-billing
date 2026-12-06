@@ -124,9 +124,7 @@ func TestAPIUserListBackwardCompat(t *testing.T) {
 	ctx := context.Background()
 	_, _ = app.DB.CreateUser(ctx, "13800240099", "h")
 	h := app.Routes()
-	// v0.57 added "count" + filter knobs but the legacy no-param call
-	// still returns "users" array — v0.40-and-earlier clients keep
-	// working.
+	// Unfiltered GET /api/admin/users returns all users in the "users" array.
 	rr := apiReq(t, h, "GET", "/api/admin/users", "rb_w", "")
 	var resp struct {
 		Users []struct {

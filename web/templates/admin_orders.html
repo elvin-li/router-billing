@@ -34,19 +34,19 @@
           <input name="user_id" type="number" min="1" value="{{.UserID}}" placeholder="user_id"
                  title="按用户 ID 精确筛选"
                  style="width:90px; padding:6px 8px; border:1px solid var(--border); border-radius:6px; font-size:13px;">
-          <button class="btn outline small" type="submit" style="width:auto;">筛选</button>
-          {{if or .Query .Status .Since .Until .UserID}}<a href="/admin/orders" class="btn ghost small" style="width:auto;">清除</a>{{end}}
+          <button class="btn outline small" type="submit">筛选</button>
+          {{if or .Query .Status .Since .Until .UserID}}<a href="/admin/orders" class="btn ghost small">清除</a>{{end}}
         </form>
-        <a href="/admin/export/orders.csv?q={{.Query}}&status={{.Status}}&since={{.Since}}&until={{.Until}}&user_id={{.UserID}}" class="btn outline small" style="width:auto;"
+        <a href="/admin/export/orders.csv?q={{.Query}}&status={{.Status}}&since={{.Since}}&until={{.Until}}&user_id={{.UserID}}" class="btn outline small"
            title="按当前筛选条件导出">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          {{template "icon-download"}}
           {{if or .Query .Status .Since .Until .UserID}}导出筛选结果{{else}}导出 CSV{{end}}
         </a>
         <form method="post" action="/admin/orders/cancel-stale" style="display:inline; margin:0;"
               onsubmit="return confirm('立即取消所有超过 24 小时的 pending 订单（置为 failed）？');">
           {{template "csrf" .}}
           <input type="hidden" name="hours" value="24">
-          <button class="btn outline small" type="submit" style="width:auto;" title="清理超过 24h 仍未支付的 pending 订单">清理过期订单</button>
+          <button class="btn outline small" type="submit" title="清理超过 24h 仍未支付的 pending 订单">清理过期订单</button>
         </form>
       </div>
     </div>
@@ -73,7 +73,7 @@
           <tbody>
             {{range .Orders}}
             <tr>
-              <td class="mono" style="font-size:12px;"><a href="/admin/orders/detail?order_no={{.OrderNo}}" style="color:#64748b; text-decoration:none;" title="查看完整时间线">{{.OrderNo}}</a></td>
+              <td class="mono" style="font-size:12px;"><a href="/admin/orders/detail?order_no={{.OrderNo}}" style="color:#64748b;" title="查看完整时间线">{{.OrderNo}}</a></td>
               <td class="mono">{{.Mac}}</td>
               <td>{{.Plan}} <span style="color:#94a3b8;">({{.Days}}天)</span></td>
               <td><strong>¥{{formatYuan .AmountCents}}</strong></td>
@@ -83,15 +83,15 @@
               <td style="color:#64748b;">{{formatTime .CreatedAt}}</td>
               <td class="row-actions">
                 {{if eq (printf "%s" .Status) "paid"}}
-                  <a href="/receipt?order_no={{.OrderNo}}" target="_blank" class="btn outline tiny" style="width:auto;">收据</a>
+                  <a href="/receipt?order_no={{.OrderNo}}" target="_blank" class="btn outline tiny">收据</a>
                   <button class="btn danger tiny" type="button" onclick="confirmRefund('{{.OrderNo}}', '{{.Mac}}', '{{.Days}}', '{{formatYuan .AmountCents}}')">退款</button>
                 {{end}}
                 {{if eq (printf "%s" .Status) "pending"}}
-                  <form method="post" action="/admin/orders/cancel" style="display:inline;"
+                  <form method="post" action="/admin/orders/cancel"
                         onsubmit="return confirm('取消订单 {{.OrderNo}}？此操作会将状态置为 failed，且不可逆转。');">
                     {{template "csrf" $}}
                     <input type="hidden" name="order_no" value="{{.OrderNo}}">
-                    <button class="btn outline tiny" type="submit" style="width:auto;">取消</button>
+                    <button class="btn outline tiny" type="submit">取消</button>
                   </form>
                 {{end}}
                 {{if eq (printf "%s" .Status) "refunded"}}<span class="pill blocked">已退款</span>{{end}}
@@ -110,7 +110,6 @@
   </main>
 </div>
 
-<!-- Refund modal — populated by confirmRefund() then submitted as a regular form. -->
 <dialog id="refundDialog" style="border:1px solid var(--border); border-radius:10px; padding:24px 28px; max-width:460px;">
   <h3 style="margin-top:0;">确认退款</h3>
   <p style="color:var(--text-soft); font-size:13px; line-height:1.6;">

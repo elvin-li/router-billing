@@ -122,8 +122,7 @@ func TestAdminLoginAlertInvalidPhoneSkipped(t *testing.T) {
 }
 
 func TestAdminLoginAuditEntryWritten(t *testing.T) {
-	// Independent of the alert: issueAdminSession should ALWAYS write a
-	// successful-login audit entry (this was missing pre-v0.17).
+	// issueAdminSession always writes a successful-login audit entry with client IP.
 	app := setupTestApp(t)
 	h := app.Routes()
 	do(t, h, "POST", "/admin/login",

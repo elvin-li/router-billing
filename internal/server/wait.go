@@ -7,8 +7,7 @@ import (
 	"router-billing/internal/models"
 )
 
-// waitFor registers a one-shot channel for the given order. Caller MUST
-// unregister via unwait when done (defer recommended).
+// waitFor registers a one-shot wakeup channel for orderNo; caller must call unwait.
 func (a *App) waitFor(orderNo string) chan struct{} {
 	ch := make(chan struct{}, 1)
 	a.waitMu.Lock()
@@ -26,6 +25,9 @@ func (a *App) unwait(orderNo string, ch chan struct{}) {
 		if c != ch {
 			out = append(out, c)
 		}
+	}
+	for i := len(out); i < len(list); i++ {
+		list[i] = nil
 	}
 	if len(out) == 0 {
 		delete(a.waiters, orderNo)
@@ -47,77 +49,64 @@ func (a *App) signalOrder(orderNo string) {
 	}
 }
 
-// GET /api/pay/wait?order_no=X
-// Long-polls up to 60s for the order to become paid. Returns immediately if
-// the order is already paid (or once it transitions during the wait).
-// Also opportunistically queries upstream every 5s if it hasn't been queried
-// recently — this means the webhook isn't needed at all in dev / no-HTTPS.
+// handlePayWait long-polls up to 60s for orderNo to become paid, opportunistically
+// querying the payment provider every 5s when no webhook arrives.
 func (a *App) handlePayWait(w http.ResponseWriter, r *http.Request) {
 	orderNo := r.URL.Query().Get("order_no")
 	if orderNo == "" {
 		http.Error(w, "missing order_no", http.StatusBadRequest)
 		return
 	}
+
+	// Register waiter before checking DB so a concurrent finalizeOrder cannot slip in missed.
+	ch := a.waitFor(orderNo)
+	defer a.unwait(orderNo, ch)
+
 	o, err := a.DB.GetOrder(r.Context(), orderNo)
 	if err != nil || o == nil {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 	if o.Status == models.OrderPaid {
-		a.respondPaid(w, r, o)
+		a.writeOrderStatus(w, r, o)
 		return
 	}
 
-	ch := a.waitFor(orderNo)
-	defer a.unwait(orderNo, ch)
-
-	deadline := time.Now().Add(60 * time.Second)
+	timeout := time.NewTimer(60 * time.Second)
+	defer timeout.Stop()
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 
-	for time.Now().Before(deadline) {
+	for {
 		select {
 		case <-ch:
-			// finalizeOrder ran; re-fetch and respond.
-			o2, _ := a.DB.GetOrder(r.Context(), orderNo)
-			if o2 != nil && o2.Status == models.OrderPaid {
-				a.respondPaid(w, r, o2)
+			if o2, _ := a.DB.GetOrder(r.Context(), orderNo); o2 != nil && o2.Status == models.OrderPaid {
+				a.writeOrderStatus(w, r, o2)
 				return
 			}
 		case <-tick.C:
-			// Tick: opportunistic upstream query.
 			o2, _ := a.DB.GetOrder(r.Context(), orderNo)
-			if o2 != nil && o2.Status == models.OrderPaid {
-				a.respondPaid(w, r, o2)
+			if o2 == nil {
+				continue
+			}
+			if o2.Status == models.OrderPaid {
+				a.writeOrderStatus(w, r, o2)
 				return
 			}
-			if o2 != nil && a.shouldQueryNow(o2) {
-				a.queryOrder(r.Context(), *o2)
-				o3, _ := a.DB.GetOrder(r.Context(), orderNo)
-				if o3 != nil && o3.Status == models.OrderPaid {
-					a.respondPaid(w, r, o3)
+			if o2.Status == models.OrderPending && a.shouldQueryNow(o2) && a.queryOrder(r.Context(), *o2) {
+				if o3, _ := a.DB.GetOrder(r.Context(), orderNo); o3 != nil && o3.Status == models.OrderPaid {
+					a.writeOrderStatus(w, r, o3)
 					return
 				}
 			}
+		case <-timeout.C:
+			writeJSON(w, http.StatusOK, orderStatusResp{
+				OrderNo: orderNo,
+				Status:  models.OrderPending,
+			})
+			return
 		case <-r.Context().Done():
 			return
 		}
 	}
-	// Timed out — browser will reissue.
-	writeJSON(w, http.StatusOK, map[string]any{
-		"order_no": orderNo,
-		"status":   "pending",
-	})
-}
-
-func (a *App) respondPaid(w http.ResponseWriter, r *http.Request, o *models.Order) {
-	resp := map[string]any{
-		"order_no": o.OrderNo,
-		"status":   "paid",
-		"mac":      o.Mac,
-	}
-	if mm, _ := a.DB.GetMAC(r.Context(), o.Mac); mm != nil {
-		resp["expires_at"] = mm.ExpiresAt
-	}
-	writeJSON(w, http.StatusOK, resp)
 }

@@ -7,10 +7,7 @@ import (
 	"time"
 )
 
-// Pre-v0.96 the dashboard template referenced .Count / .Revenue on each
-// PlanSales row but the struct exports OrdersCount / TotalCents — Go's
-// html/template silently renders `<no value>` for unknown fields. v0.96
-// fixes the field names so the chart actually shows numbers.
+// Dashboard plan-sales rows render OrdersCount and formatted TotalCents without missing template keys.
 func TestAdminDashboardPlanSalesRendersValues(t *testing.T) {
 	app := setupTestApp(t)
 	ctx := context.Background()
@@ -43,7 +40,7 @@ func TestAdminDashboardPlanSalesRendersValues(t *testing.T) {
 	if !strings.Contains(chunk, "<td>1</td>") {
 		t.Errorf("expected 1-order count in chunk; got %s", chunk)
 	}
-	// And critically — NO <no value> anywhere (pre-v0.96 footprint).
+	// Ensure no unresolved template field placeholder renders.
 	if strings.Contains(chunk, "&lt;no value&gt;") || strings.Contains(chunk, "<no value>") {
 		t.Errorf("template-key-miss: 'no value' rendered; chunk=%s", chunk)
 	}

@@ -18,7 +18,7 @@ type Config struct {
 	PaidIface    string          `yaml:"paid_iface"`
 	PortalHost   string          `yaml:"portal_host"`
 	PortalPort   int             `yaml:"portal_port"`
-	Admin        Admin           `yaml:"admin"`         // legacy single-admin
+	Admin        Admin           `yaml:"admin"`         // single-admin shorthand
 	Admins       []Admin         `yaml:"admins"`        // multi-admin list
 	APITokens    []APIToken      `yaml:"api_tokens"`    // Bearer tokens for /api/admin/*
 	MetricsToken string          `yaml:"metrics_token"` // optional bearer for /metrics
@@ -67,18 +67,14 @@ type Security struct {
 	// table that grows forever will eventually hurt query latency.
 	AuditLogKeep int `yaml:"audit_log_keep,omitempty"`
 
-	// PasswordStrength selects which validator runs at user register /
-	// reset:
-	//   "" / "lax"    → models.ValidPassword (length-only)
-	//   "strict"      → models.ValidPasswordStrong (commons + letter+digit)
-	// Default "" / lax preserves the original v0.0 behavior.
+	// PasswordStrength selects the user password validator:
+	// "" / "lax" uses models.ValidPassword (length 6..72);
+	// "strict" uses models.ValidPasswordStrong.
 	PasswordStrength string `yaml:"password_strength,omitempty"`
 
-	// AutoCancelStaleOrderHours: when > 0, the 2-hour purgeLoop also
-	// flips every order with status='pending' AND created_at older than
-	// this many hours to status='failed'. Same atomic semantics as v0.55's
-	// /api/admin/orders/cancel-stale; this saves operators having to
-	// wire up cron. 0 (default) = disabled. Clamped to [1, 720] (1h .. 30d).
+	// AutoCancelStaleOrderHours, when > 0, transitions pending orders older
+	// than N hours (clamped to 1..720) to status='failed' during the 2-hour
+	// background purge loop. 0 disables.
 	AutoCancelStaleOrderHours int `yaml:"auto_cancel_stale_order_hours,omitempty"`
 }
 
@@ -87,9 +83,6 @@ func (s Security) AutoCancelStaleOrders() int {
 	h := s.AutoCancelStaleOrderHours
 	if h <= 0 {
 		return 0
-	}
-	if h < 1 {
-		return 1
 	}
 	if h > 720 {
 		return 720
@@ -103,7 +96,7 @@ func (s Security) PasswordStrengthStrict() bool {
 	return strings.EqualFold(strings.TrimSpace(s.PasswordStrength), "strict")
 }
 
-// AuditLogKeep returns the clamped retention count.
+// AuditLogRetention returns the clamped audit_log retention count.
 func (s Security) AuditLogRetention() int {
 	n := s.AuditLogKeep
 	if n <= 0 {
@@ -151,34 +144,19 @@ type Admin struct {
 	TOTPSecret   string `yaml:"totp_secret"`
 }
 
-// SSIDInfo holds the names + secure-SSID password so admins can render printable
-// join-WiFi QR cards. Optional — purely informational.
-// APIToken is a Bearer token that grants programmatic admin access. Set
-// `Token` to a long random string (generate with `--gen-api-token`) and
-// `Label` to whatever describes the consumer (e.g. "monitoring-script").
-// The token compares constant-time; rotating = remove + add a new line.
+// APIToken configures a Bearer token for programmatic /api/admin/* access.
+// Tokens are compared in constant time; rotate by replacing the entry.
 type APIToken struct {
 	Token string `yaml:"token"`
 	Label string `yaml:"label"`
-	// ReadOnly limits the token to GET endpoints (/api/admin/health,
-	// /api/admin/macs). Default false = legacy full access, so adding
-	// `readonly: true` to a token is a strict tightening — never a break.
-	// Useful for monitoring scripts / dashboards that should never be
-	// able to grant or revoke MAC subscriptions.
+	// ReadOnly restricts the token to GET endpoints. Defaults to false (read/write).
 	ReadOnly bool `yaml:"readonly,omitempty"`
-	// RateLimitPerMin caps how many requests this token can make per
-	// minute (rolling 60s window). 0/missing = no limit. Helpful when a
-	// bug in a monitoring script could otherwise hammer /api/admin/macs
-	// every second.
+	// RateLimitPerMin caps requests per rolling 60s window for this token (0 = unlimited).
 	RateLimitPerMin int `yaml:"rate_limit_per_min,omitempty"`
 }
 
-// SSIDInfo names + PSK keys for the printable SSID-cards page.
-//
-// As of v0.9 the "Free" SSID is intended for trusted friends + the
-// admin's own management traffic — it MUST have a WPA2 key
-// (free_key). The cards page renders the key alongside the QR so the
-// admin can show it on the printed card.
+// SSIDInfo holds WiFi SSID names and WPA2 keys displayed on /admin/ssid-cards.
+// FreeKey sets the WPA2 password for the friends/management SSID.
 type SSIDInfo struct {
 	Free       string `yaml:"free"`
 	FreeKey    string `yaml:"free_key"` // WPA2-PSK for the friends/management SSID
@@ -235,20 +213,8 @@ type Backup struct {
 	Interval   time.Duration `yaml:"interval"`
 }
 
-// SMSConfig selects which SMS provider (if any) backs the password-reset
-// and notification flows.
-//
-//	sms:
-//	  provider: aliyun      # "" / console / aliyun
-//	  aliyun:
-//	    access_key_id: ...
-//	    access_key_secret: ...
-//	    sign_name: MyApp
-//	    template_code: SMS_1234
-//
-// When provider == "" SMS features are disabled gracefully — handlers
-// either degrade to the existing "show temp password once" path or hide
-// the SMS button entirely.
+// SMSConfig configures the SMS provider used for password resets, alerts, and reminders.
+// When Provider is empty, SMS features are disabled gracefully.
 type SMSConfig struct {
 	Provider string       `yaml:"provider"`
 	Aliyun   AliyunSMSCfg `yaml:"aliyun"`
@@ -296,10 +262,8 @@ type Webhook struct {
 	Secret string `yaml:"secret"`
 }
 
-// WalledGarden lets unpaid devices on Paid_WiFi reach a short list of domains
-// (typically WeChat / Alipay servers) so they can complete payment without
-// being whitelisted first. Domains are re-resolved every RefreshInterval; an
-// nftables ipv4 set is kept in sync. IPv6 is not supported yet.
+// WalledGarden allows unpaid devices on Paid_WiFi to reach configured domains
+// (such as payment gateways and captive-portal probes) via a refreshed IPv4 nftables set.
 type WalledGarden struct {
 	Domains         []string      `yaml:"domains"`
 	RefreshInterval time.Duration `yaml:"refresh_interval"`
@@ -389,10 +353,11 @@ func (c *Config) applyDefaults() {
 }
 
 func (c *Config) validate() error {
-	if len(c.AdminList()) == 0 {
+	admins := c.AdminList()
+	if len(admins) == 0 {
 		return fmt.Errorf("at least one admin is required (set admin.* or admins[])")
 	}
-	for _, a := range c.AdminList() {
+	for _, a := range admins {
 		if a.Username == "" {
 			return fmt.Errorf("admin entry missing username")
 		}
@@ -424,25 +389,6 @@ func (c *Config) validate() error {
 	return nil
 }
 
-// PlanKeys returns plan keys in a stable order (month before year).
-func (c *Config) PlanKeys() []string {
-	preferred := []string{"month", "year"}
-	out := []string{}
-	seen := map[string]bool{}
-	for _, k := range preferred {
-		if _, ok := c.Plans[k]; ok {
-			out = append(out, k)
-			seen[k] = true
-		}
-	}
-	for k := range c.Plans {
-		if !seen[k] {
-			out = append(out, k)
-		}
-	}
-	return out
-}
-
 // PortalBase returns "http://host:port" used as portal URL base.
 func (c *Config) PortalBase() string {
 	host := strings.TrimSpace(c.PortalHost)
@@ -452,9 +398,13 @@ func (c *Config) PortalBase() string {
 	return fmt.Sprintf("http://%s:%d", host, c.PortalPort)
 }
 
-// AdminList returns the merged list of admin users (legacy single + new list).
+// AdminList returns all configured admins, merging Admin and Admins.
 func (c *Config) AdminList() []Admin {
-	var out []Admin
+	n := len(c.Admins)
+	if c.Admin.Username != "" {
+		n++
+	}
+	out := make([]Admin, 0, n)
 	if c.Admin.Username != "" {
 		out = append(out, c.Admin)
 	}
@@ -462,19 +412,18 @@ func (c *Config) AdminList() []Admin {
 	return out
 }
 
-// AuthenticateAdmin returns true if username+password match any admin.
-// Walks the full list to avoid timing leaks of which admin exists.
+// AuthenticateAdmin reports whether username and password match any configured admin.
 func (c *Config) AuthenticateAdmin(username, password string) bool {
 	_, ok := c.AuthenticateAdminFull(username, password)
 	return ok
 }
 
-// AuthenticateAdminFull returns the matched Admin (or nil) plus an ok flag.
-// Lets the caller decide whether to demand a TOTP second factor.
-// Walks the full list to avoid timing leaks of which admin exists.
+// AuthenticateAdminFull returns the matched Admin (or nil) using constant-time
+// comparison across the full admin list.
 func (c *Config) AuthenticateAdminFull(username, password string) (*Admin, bool) {
+	list := c.AdminList()
 	var match *Admin
-	for i, a := range c.AdminList() {
+	for i, a := range list {
 		userOK := subtle.ConstantTimeCompare([]byte(username), []byte(a.Username)) == 1
 		var passOK bool
 		if a.PasswordHash != "" {
@@ -483,30 +432,24 @@ func (c *Config) AuthenticateAdminFull(username, password string) (*Admin, bool)
 			passOK = subtle.ConstantTimeCompare([]byte(password), []byte(a.Password)) == 1
 		}
 		if userOK && passOK {
-			// Pin to the slice element so the returned pointer survives loop exit.
-			list := c.AdminList()
 			match = &list[i]
 		}
 	}
 	return match, match != nil
 }
 
-// LookupAdmin returns the admin with the given username, or nil.
-// Useful for checking TOTPSecret after the password stage.
+// LookupAdmin returns the admin matching username, or nil.
 func (c *Config) LookupAdmin(username string) *Admin {
-	for i, a := range c.AdminList() {
+	list := c.AdminList()
+	for i, a := range list {
 		if subtle.ConstantTimeCompare([]byte(username), []byte(a.Username)) == 1 {
-			list := c.AdminList()
 			return &list[i]
 		}
 	}
 	return nil
 }
 
-// MatchAPIToken returns the label of a matching API token, or "" if no match.
-// Walks the whole list to defeat timing-side-channel deduction of which
-// token is configured. Kept as a thin wrapper around MatchAPITokenFull for
-// callers that don't care about the readonly bit.
+// MatchAPIToken returns the label of the matching API token ("unnamed-token" if blank), or "" on miss.
 func (c *Config) MatchAPIToken(presented string) string {
 	t := c.MatchAPITokenFull(presented)
 	if t == nil {
@@ -518,9 +461,8 @@ func (c *Config) MatchAPIToken(presented string) string {
 	return t.Label
 }
 
-// MatchAPITokenFull returns the full APIToken on success so the caller can
-// also inspect ReadOnly / future scopes. Returns nil on no match.
-// Still walks the whole list for constant-time comparison.
+// MatchAPITokenFull returns the matching APIToken (or nil) using constant-time
+// comparison across all configured entries.
 func (c *Config) MatchAPITokenFull(presented string) *APIToken {
 	if presented == "" {
 		return nil

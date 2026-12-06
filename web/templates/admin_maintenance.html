@@ -15,7 +15,7 @@
         <h1>维护</h1>
         <div class="crumbs">备份下载 · 恢复上传 · 健康检查</div>
       </div>
-      <a href="/admin/health" target="_blank" class="btn outline small" style="width:auto;">查看 /health JSON</a>
+      <a href="/admin/health" target="_blank" class="btn outline small">查看 /health JSON</a>
     </div>
 
     {{template "flash" .}}
@@ -34,7 +34,7 @@
       <h2>下载完整备份</h2>
       <p class="desc">即下即得 · 含所有 MAC / 订单 / 用户 / 充值码 / 审计日志。WAL checkpoint 后流式输出。</p>
       <p>当前 DB：<code>{{.DBPath}}</code>（{{humanBytes .DBSize}}）</p>
-      <a href="/admin/backup" class="btn primary" style="width:auto;display:inline-block;">立即下载 .db 文件</a>
+      <a href="/admin/backup" class="btn primary" style="width:auto;">立即下载 .db 文件</a>
     </section>
 
     <section class="admin-card">
@@ -73,7 +73,7 @@
           {{template "csrf" .}}
           <button class="btn outline" type="submit" style="width:auto;">发送测试事件</button>
         </form>
-        <p class="hint" style="font-size:12px; color:var(--text-soft); margin-top:10px;">
+        <p class="hint" style="font-size:12px; margin-top:10px;">
           点击后发送一个 <code>type=test</code> 事件，请到对端服务确认收到。每次发送也写入审计日志。
         </p>
       {{else}}
@@ -86,7 +86,7 @@
 
     <section class="admin-card">
       <h2>手动触发后台任务</h2>
-      <p class="hint" style="font-size:12px; color:var(--text-soft);">
+      <p class="hint" style="font-size:12px;">
         通常 purgeLoop 每 2 小时自动执行；下方按钮用于刚改了配置 / 套餐
         后想立即生效的场景。两个操作都会写入审计日志。
       </p>
@@ -101,7 +101,7 @@
         {{template "csrf" .}}
         <button class="btn outline" type="submit" style="width:auto;">立即执行到期扫描</button>
       </form>
-      <p class="hint" style="font-size:12px; color:var(--text-soft); margin-top:10px;">
+      <p class="hint" style="font-size:12px; margin-top:10px;">
         相当于 purgeLoop 中的 ExpireDueMACs() + MACSvc.Resync()。
       </p>
 
@@ -112,7 +112,7 @@
         {{template "csrf" .}}
         <button class="btn outline" type="submit" style="width:auto;">立即裁剪审计日志</button>
       </form>
-      <p class="hint" style="font-size:12px; color:var(--text-soft); margin-top:10px;">
+      <p class="hint" style="font-size:12px; margin-top:10px;">
         保留最新 <code>security.audit_log_keep</code>（当前 {{.AuditKeep}}）条，
         其余按时间从旧到新删除。
       </p>
@@ -129,7 +129,7 @@
         {{template "csrf" .}}
         <button class="btn outline" type="submit" style="width:auto;">立即执行 PRAGMA optimize</button>
       </form>
-      <p class="hint" style="font-size:12px; color:var(--text-soft); margin-top:10px;">
+      <p class="hint" style="font-size:12px; margin-top:10px;">
         SQLite 建议的"轻量级"优化（重新分析查询计划）。purgeLoop 每周执行；
         刚做完较大数据迁移想立即生效时点这里。<strong>VACUUM 不在这里</strong>——
         它会锁住数据库且耗时较长，请使用 <code>sqlite3 ... "VACUUM"</code>

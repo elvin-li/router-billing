@@ -7,20 +7,18 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"router-billing/internal/models"
 )
 
-// GET /admin/plans — list (DB overlay first, fall back to config) + add/edit form
+// handleAdminPlans renders GET /admin/plans with merged DB and config plans.
 func (a *App) handleAdminPlans(w http.ResponseWriter, r *http.Request) {
-	plans := a.activePlans(r.Context())
 	a.render(w, "admin_plans.html", a.adminCtx(r, "plans", map[string]any{
-		"Plans": plans,
+		"Plans": a.activePlans(r.Context()),
 	}))
 }
 
-// POST /admin/plans/save  {key, label, days, price_cents, sort_order, enabled}
+// handleAdminPlanSave validates and upserts a plan override (POST /admin/plans/save).
 func (a *App) handleAdminPlanSave(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/plans", http.StatusSeeOther)
@@ -37,30 +35,8 @@ func (a *App) handleAdminPlanSave(w http.ResponseWriter, r *http.Request) {
 	sortOrder, _ := strconv.Atoi(r.PostForm.Get("sort_order"))
 	enabled := r.PostForm.Get("enabled") != "off"
 
-	// Lower-bound checks (existing behavior) — required fields must be set
-	// to something usable.
-	if key == "" || label == "" || days <= 0 || price <= 0 {
-		http.Redirect(w, r, "/admin/plans?err=invalid_days", http.StatusSeeOther)
-		return
-	}
-	// Upper-bound + format checks — catch the typo where an operator types
-	// "30000" instead of "30 days" or "1000000" (=¥10000) instead of "10000"
-	// (=¥100). Without these the saved plan ships immediately to /buy and
-	// could result in a real customer charge or an absurd expiry date.
-	if !planKeyOK(key) {
-		http.Redirect(w, r, "/admin/plans?err=bad_key", http.StatusSeeOther)
-		return
-	}
-	if len(label) > 64 {
-		http.Redirect(w, r, "/admin/plans?err=label_too_long", http.StatusSeeOther)
-		return
-	}
-	if days > 3650 { // 10 years
-		http.Redirect(w, r, "/admin/plans?err=days_too_large", http.StatusSeeOther)
-		return
-	}
-	if price > 10000000 { // ¥100,000 — extra-zero typo guard
-		http.Redirect(w, r, "/admin/plans?err=price_too_large", http.StatusSeeOther)
+	if errCode, _, _ := validatePlanInput(key, label, days, price); errCode != "" {
+		http.Redirect(w, r, "/admin/plans?err="+errCode, http.StatusSeeOther)
 		return
 	}
 	p := models.Plan{
@@ -76,7 +52,7 @@ func (a *App) handleAdminPlanSave(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin/plans?ok=1", http.StatusSeeOther)
 }
 
-// POST /admin/plans/delete  {key}
+// handleAdminPlanDelete deletes a DB plan override (POST /admin/plans/delete).
 func (a *App) handleAdminPlanDelete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/plans", http.StatusSeeOther)
@@ -94,11 +70,7 @@ func (a *App) handleAdminPlanDelete(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin/plans?ok=1", http.StatusSeeOther)
 }
 
-// planKeyOK validates the plan_key form input. The key is used in URLs
-// (/buy?plan=<key>), audit-log targets, and as a primary key in the DB,
-// so we restrict it to ASCII letters/digits/hyphen/underscore. Length cap
-// matches the DB column's practical use — anything longer is almost
-// certainly a paste accident.
+// planKeyOK checks that s matches [A-Za-z0-9_-]{1,32}.
 func planKeyOK(s string) bool {
 	if len(s) == 0 || len(s) > 32 {
 		return false
@@ -106,10 +78,7 @@ func planKeyOK(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
-		case c >= 'a' && c <= 'z':
-		case c >= 'A' && c <= 'Z':
-		case c >= '0' && c <= '9':
-		case c == '-' || c == '_':
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_':
 		default:
 			return false
 		}
@@ -117,16 +86,13 @@ func planKeyOK(s string) bool {
 	return true
 }
 
-// activePlans returns DB plans where present, falling back to config plans.
-// Config plans that have a same-keyed DB row are replaced; new DB plans are added.
-// Config plans the admin hasn't touched still work.
+// activePlans merges config-defined plans with DB overrides (including disabled rows) sorted by SortOrder then Days.
 func (a *App) activePlans(ctx context.Context) []models.Plan {
-	out := map[string]models.Plan{}
+	out := make(map[string]models.Plan, len(a.Cfg.Plans))
 	for k, p := range a.Cfg.Plans {
 		out[k] = models.Plan{
 			Key: k, Label: p.Label, Days: p.Days,
 			PriceCents: p.PriceCents, Enabled: true,
-			UpdatedAt: time.Time{},
 		}
 	}
 	if dbPlans, err := a.DB.ListPlans(ctx); err == nil {
@@ -134,20 +100,18 @@ func (a *App) activePlans(ctx context.Context) []models.Plan {
 			out[p.Key] = p
 		}
 	}
-	keys := make([]string, 0, len(out))
-	for k := range out {
-		keys = append(keys, k)
+	res := make([]models.Plan, 0, len(out))
+	for _, p := range out {
+		res = append(res, p)
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		pi, pj := out[keys[i]], out[keys[j]]
-		if pi.SortOrder != pj.SortOrder {
-			return pi.SortOrder < pj.SortOrder
+	sort.Slice(res, func(i, j int) bool {
+		if res[i].SortOrder != res[j].SortOrder {
+			return res[i].SortOrder < res[j].SortOrder
 		}
-		return pi.Days < pj.Days
+		if res[i].Days != res[j].Days {
+			return res[i].Days < res[j].Days
+		}
+		return res[i].Key < res[j].Key
 	})
-	res := make([]models.Plan, 0, len(keys))
-	for _, k := range keys {
-		res = append(res, out[k])
-	}
 	return res
 }

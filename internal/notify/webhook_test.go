@@ -235,12 +235,11 @@ func TestPersistentFailureDropsAfterFullSchedule(t *testing.T) {
 }
 
 func TestLegacyRetryDelayBehavesAsOneShot(t *testing.T) {
-	// Old code-paths set RetryDelay and expect "one retry then drop".
-	// Confirm that still works when BackoffSchedule is nil.
+	// Single-retry fallback: RetryDelay triggers one retry then drops when BackoffSchedule is nil.
 	srv := newCaptureSrv(t, func(int) int { return 500 })
 	n := New(srv.srv.URL, "")
 	n.RetryDelay = 5 * time.Millisecond
-	n.BackoffSchedule = nil // legacy path
+	n.BackoffSchedule = nil // single-retry fallback path
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

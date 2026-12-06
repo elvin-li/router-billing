@@ -45,8 +45,7 @@ func TestAPIHealthIncludesAttentionCounters(t *testing.T) {
 	}
 }
 
-// Anti-regression: pre-v0.61 health fields must still be present so
-// existing monitoring scripts don't break.
+// Core top-level health fields must remain present for monitoring consumers.
 func TestAPIHealthBackwardCompatFields(t *testing.T) {
 	app := setupTestApp(t)
 	app.Cfg.APITokens = []config.APIToken{{Token: "rb_w", Label: "ops"}}

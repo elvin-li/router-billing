@@ -13,7 +13,7 @@
     <div class="admin-header">
       <div>
         <h1>
-          <a href="/admin/macs" style="color:var(--text-soft); text-decoration:none;">← MAC</a>
+          <a href="/admin/macs" style="color:var(--text-soft);">← MAC</a>
           / <code>{{.MAC.Mac}}</code>
         </h1>
         <div class="crumbs">
@@ -31,23 +31,23 @@
     {{if eq .OK "notes"}}<div class="flash ok">备注已保存 ✓</div>{{end}}
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">基本信息</h2>
+      <h2>基本信息</h2>
       <table class="data">
         <tbody>
-          <tr><th style="text-align:left;width:140px;">MAC</th><td class="mono">{{.MAC.Mac}}</td></tr>
-          <tr><th style="text-align:left;">备注</th><td>{{if .MAC.Label}}{{.MAC.Label}}{{else}}<span style="color:var(--text-soft);">—</span>{{end}}</td></tr>
-          <tr><th style="text-align:left;">状态</th><td>
+          <tr><th style="width:140px;">MAC</th><td class="mono">{{.MAC.Mac}}</td></tr>
+          <tr><th>备注</th><td>{{if .MAC.Label}}{{.MAC.Label}}{{else}}<span style="color:var(--text-soft);">—</span>{{end}}</td></tr>
+          <tr><th>状态</th><td>
             {{if eq (printf "%s" .MAC.Status) "active"}}<span class="pill active">活跃</span>
             {{else if eq (printf "%s" .MAC.Status) "blocked"}}<span class="pill blocked">已封禁</span>
             {{else}}<span class="pill expired">已过期</span>{{end}}
           </td></tr>
-          <tr><th style="text-align:left;">到期时间</th><td>{{formatTime .MAC.ExpiresAt}}</td></tr>
-          <tr><th style="text-align:left;">归属用户</th><td>
+          <tr><th>到期时间</th><td>{{formatTime .MAC.ExpiresAt}}</td></tr>
+          <tr><th>归属用户</th><td>
             {{if .Owner}}<a href="/admin/users/detail?id={{.Owner.ID}}">{{.Owner.Phone}}</a>{{else}}<span style="color:var(--text-soft);">未绑定</span>{{end}}
           </td></tr>
-          <tr><th style="text-align:left;">更新时间</th><td>{{formatTime .MAC.UpdatedAt}}</td></tr>
+          <tr><th>更新时间</th><td>{{formatTime .MAC.UpdatedAt}}</td></tr>
           {{if .Sighting}}
-          <tr><th style="text-align:left;">最近在线</th><td>
+          <tr><th>最近在线</th><td>
             <span class="pill active" title="ARP / dnsmasq lease 探测时间">在线</span>
             <span style="color:var(--text-soft); margin-left:8px;">
               {{formatTime .Sighting.LastSeen}}
@@ -55,29 +55,29 @@
               {{if .Sighting.Hostname}}· <code>{{.Sighting.Hostname}}</code>{{end}}
             </span>
           </td></tr>
-          <tr><th style="text-align:left;">首次发现</th><td style="color:var(--text-soft);">{{formatTime .Sighting.FirstSeen}}</td></tr>
+          <tr><th>首次发现</th><td style="color:var(--text-soft);">{{formatTime .Sighting.FirstSeen}}</td></tr>
           {{else}}
-          <tr><th style="text-align:left;">最近在线</th><td><span style="color:var(--text-soft);">无网络探测记录（设备未曾出现在 ARP / dnsmasq）</span></td></tr>
+          <tr><th>最近在线</th><td><span style="color:var(--text-soft);">无网络探测记录（设备未曾出现在 ARP / dnsmasq）</span></td></tr>
           {{end}}
         </tbody>
       </table>
     </section>
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">备注</h2>
+      <h2>备注</h2>
       <p class="desc">客服备注 / 支持上下文。不会出现在用户端任何视图。最多 1000 字。</p>
       <form method="post" action="/admin/macs/notes">
         {{template "csrf" .}}
         <input type="hidden" name="mac" value="{{.MAC.Mac}}">
         <textarea name="notes" rows="4" style="width:100%; padding:8px; border:1px solid var(--border); border-radius:6px; font-size:13px;" maxlength="1000" placeholder="如：客户反映高流量是因为 IPTV。或：共享设备，全家使用。">{{.MAC.Notes}}</textarea>
         <div style="margin-top:8px;">
-          <button class="btn primary small" type="submit" style="width:auto;">保存备注</button>
+          <button class="btn primary small" type="submit">保存备注</button>
         </div>
       </form>
     </section>
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">相关订单 ({{len .Orders}})</h2>
+      <h2>相关订单 ({{len .Orders}})</h2>
       {{if .Orders}}
       <div class="table-wrap">
         <table class="data">
@@ -96,12 +96,12 @@
         </table>
       </div>
       {{else}}
-      <p class="hint" style="color:var(--text-soft); font-size:13px;">该 MAC 尚无关联订单（可能通过充值码或管理员手动添加）。</p>
+      <p class="hint" style="font-size:13px;">该 MAC 尚无关联订单（可能通过充值码或管理员手动添加）。</p>
       {{end}}
     </section>
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">时间线 · 审计日志 ({{len .Timeline}})</h2>
+      <h2>时间线 · 审计日志 ({{len .Timeline}})</h2>
       {{if .Timeline}}
       <div class="table-wrap">
         <table class="data">
@@ -119,7 +119,7 @@
         </table>
       </div>
       {{else}}
-      <p class="hint" style="color:var(--text-soft); font-size:13px;">无审计记录。</p>
+      <p class="hint" style="font-size:13px;">无审计记录。</p>
       {{end}}
     </section>
   </main>

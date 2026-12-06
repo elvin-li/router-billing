@@ -1,0 +1,55 @@
+name: Build OpenWrt for TL-WR710N v1.1 (LE270 USB Modem)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  OPENWRT_VERSION: "19.07.10"
+  IMAGEBUILDER_URL: "https://downloads.openwrt.org/releases/19.07.10/targets/ath79/generic/openwrt-imagebuilder-19.07.10-ath79-generic.Linux-x86_64.tar.xz"
+  PROFILE: "tplink_tl-wr710n-v1"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: no-luci
+            desc: "LE270 USB Modem + Auto-Dial (No LuCI, 32MB RAM optimal)"
+            extra_packages: ""
+          - name: mini-luci
+            desc: "LE270 USB Modem + Auto-Dial + Mini LuCI"
+            extra_packages: "uhttpd luci-mod-admin-full luci-theme-bootstrap"
+
+    name: "${{ matrix.name }} - ${{ matrix.desc }}"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python2
+          sudo ln -sf /usr/bin/python2 /usr/bin/python
+
+      - name: Download ImageBuilder
+        run: |
+          wget -q "${{ env.IMAGEBUILDER_URL }}"
+          tar xf openwrt-imagebuilder-*.tar.xz
+          mv openwrt-imagebuilder-*-ath79-generic.Linux-x86_64 imagebuilder
+
+      - name: Build firmware
+        run: |
+          chmod +x files/etc/uci-defaults/* files/etc/init.d/* files/usr/sbin/*
+          cd imagebuilder
+          make image PROFILE="${{ env.PROFILE }}" \
+            PACKAGES="kmod-usb-core kmod-usb2 kmod-usb-ohci kmod-usb-chipidea2 kmod-usb-net kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm kmod-usb-acm kmod-usb-serial kmod-usb-serial-option usb-modeswitch usbutils chat comgt -ppp-mod-pppoe -kmod-pppoe -kmod-pppox -ip6tables -odhcp6c -kmod-ipv6 -kmod-ip6tables -odhcpd-ipv6only ${{ matrix.extra_packages }}" \
+            FILES="../files"
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-wr710n-v1-le270-${{ matrix.name }}
+          path: imagebuilder/bin/targets/ath79/generic/*wr710n-v1*.bin

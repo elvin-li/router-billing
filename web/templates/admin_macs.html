@@ -22,7 +22,7 @@
     {{if .Attention.Total}}
     <div class="attention">
       <div class="attention-head">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        {{template "icon-alert"}}
         <span>需要关注 <strong>{{.Attention.Total}}</strong> 项</span>
       </div>
       <div class="attention-grid">
@@ -36,7 +36,7 @@
 
     <div class="stats-row">
       <div class="stat">
-        <div class="stat-icon brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></div>
+        <div class="stat-icon brand">{{template "icon-device"}}</div>
         <div class="stat-text"><span class="stat-label">已授权 MAC</span><span class="stat-value">{{.Stats.Total}}</span><svg class="spark" data-metric="mac_total" width="100" height="22"></svg></div>
       </div>
       <div class="stat">
@@ -44,11 +44,11 @@
         <div class="stat-text"><span class="stat-label">当前活跃</span><span class="stat-value">{{.Stats.Active}}</span><svg class="spark" data-metric="mac_active" width="100" height="22"></svg></div>
       </div>
       <div class="stat">
-        <div class="stat-icon warning"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></div>
+        <div class="stat-icon warning">{{template "icon-clock"}}</div>
         <div class="stat-text"><span class="stat-label">已过期</span><span class="stat-value">{{.Stats.Expired}}</span></div>
       </div>
       <div class="stat">
-        <div class="stat-icon brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg></div>
+        <div class="stat-icon brand">{{template "icon-dollar"}}</div>
         <div class="stat-text"><span class="stat-label">累计已付订单</span><span class="stat-value">¥{{formatYuan .Stats.RevenueCents}}</span><svg class="spark" data-metric="revenue_cents" width="100" height="22"></svg></div>
       </div>
     </div>
@@ -141,24 +141,24 @@
             <option value="expired" {{if eq .Status "expired"}}selected{{end}}>expired</option>
             <option value="blocked" {{if eq .Status "blocked"}}selected{{end}}>blocked</option>
           </select>
-          <button class="btn outline small" type="submit" style="width:auto;">筛选</button>
-          {{if or .Query .Status}}<a href="/admin/macs" class="btn ghost small" style="width:auto;">清除</a>{{end}}
+          <button class="btn outline small" type="submit">筛选</button>
+          {{if or .Query .Status}}<a href="/admin/macs" class="btn ghost small">清除</a>{{end}}
         </form>
       </div>
         <div class="table-wrap">
         <table class="data">
           <thead><tr>
-            <th style="width:32px;"><input type="checkbox" id="bulk-all" onclick="document.querySelectorAll('.bulk-pick').forEach(c=>c.checked=this.checked); refreshBulk();"></th>
+            <th style="width:32px;"><input type="checkbox" onclick="document.querySelectorAll('.bulk-pick').forEach(c=>c.checked=this.checked); refreshBulk();"></th>
             <th>MAC</th><th>备注</th><th>状态</th><th>到期时间</th><th>剩余</th><th>操作</th>
           </tr></thead>
           <tbody>
             {{range .MACs}}
             <tr>
               <td><input type="checkbox" value="{{.Mac}}" class="bulk-pick" onchange="refreshBulk()"></td>
-              <td class="mono"><a href="/admin/macs/detail?mac={{.Mac}}" style="color:inherit; text-decoration:none;" title="查看完整时间线">{{.Mac}}</a></td>
+              <td class="mono"><a href="/admin/macs/detail?mac={{.Mac}}" style="color:inherit;" title="查看完整时间线">{{.Mac}}</a></td>
               <td>
                 {{if .Label}}{{.Label}}{{else}}<span style="color:#9ca3af;">—</span>{{end}}
-                {{if .Notes}}<div style="font-size:11px; color:var(--text-soft); margin-top:2px; max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="{{.Notes}}">📝 {{.Notes}}</div>{{end}}
+                {{if .Notes}}<div class="mac-note" title="{{.Notes}}">📝 {{.Notes}}</div>{{end}}
               </td>
               <td><span class="pill {{.Status}}">{{.Status}}</span></td>
               <td>{{formatTime .ExpiresAt}}</td>
@@ -170,7 +170,7 @@
                   <input type="number" name="days" min="1" placeholder="+天" title="续费天数">
                   <button class="btn outline tiny" type="submit">续费</button>
                 </form>
-                <a href="/admin/macs/schedule?mac={{.Mac}}" class="btn ghost tiny" style="width:auto;" title="设置时段限制">时段</a>
+                <a href="/admin/macs/schedule?mac={{.Mac}}" class="btn ghost tiny" title="设置时段限制">时段</a>
                 {{if ne (printf "%s" .Status) "blocked"}}
                 <form method="post" action="/admin/macs/revoke"
                       onsubmit="return confirm('封禁 {{.Mac}}？\n下线该 MAC（防火墙立即移除）但保留 DB 记录，下次付费可恢复。')">
@@ -199,8 +199,8 @@
         <div class="bulk-bar" style="display:none;" id="bulk-bar">
           <span id="bulk-count">0</span> 个 MAC 选中
           <input type="number" id="bulk-days" min="1" placeholder="续费天数" style="width:100px; padding:6px 8px; border:1px solid var(--border); border-radius:6px;">
-          <button class="btn primary tiny" type="button" onclick="submitBulk('extend')" style="width:auto;">批量续费</button>
-          <button class="btn danger tiny" type="button" onclick="submitBulk('delete')" style="width:auto;">批量删除</button>
+          <button class="btn primary tiny" type="button" onclick="submitBulk('extend')">批量续费</button>
+          <button class="btn danger tiny" type="button" onclick="submitBulk('delete')">批量删除</button>
         </div>
       <script>
         function refreshBulk() {
@@ -218,7 +218,6 @@
             if (!d || d < 1) { alert('请填入续费天数'); return; }
           }
           if (!confirm(`对 ${picked.length} 个 MAC 执行「${action === 'delete' ? '删除' : '续费'}」？`)) return;
-          // Build + submit a transient form (no HTML5 nesting issues).
           const csrf = document.cookie.match(/(?:^|; )rb_csrf=([^;]+)/);
           const form = document.createElement('form');
           form.method = 'POST';

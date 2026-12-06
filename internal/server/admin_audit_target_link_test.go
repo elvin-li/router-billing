@@ -21,8 +21,7 @@ func TestAuditTargetHrefShapes(t *testing.T) {
 		{"not-a-mac-or-order", ""},
 		// 11-digit starts-with-1 → phone (CN mobile shape).
 		{"12345678901", "/admin/sms-log?phone=12345678901"},
-		// v0.95: short pure-digit targets are user IDs (from user_grant
-		// audit rows where target = user.ID stringified).
+		// Short pure-digit targets are user IDs (from user_grant audit rows).
 		{"42", "/admin/users/detail?id=42"},
 		{"100000", "/admin/users/detail?id=100000"},
 		// 10-digit pure number: not phone (not 11), not user_id (too long).

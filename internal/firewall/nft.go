@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os/exec"
 	"strings"
@@ -12,31 +13,18 @@ import (
 	"time"
 )
 
-// Manager keeps the nftables `mac_paid` set in sync with the DB.
-//
-// Layout managed externally by /etc/firewall.user.billing:
-//
-//	table inet billing {
-//	    set mac_paid { type ether_addr; }
-//	    chain pre  { type nat    hook prerouting priority -1;
-//	                 iifname "br-paid" ether saddr @mac_paid return
-//	                 iifname "br-paid" tcp dport 80 redirect to :8080
-//	                 iifname "br-paid" tcp dport 443 reject }
-//	    chain fwd  { type filter hook forward    priority -1;
-//	                 iifname "br-paid" ether saddr @mac_paid return
-//	                 iifname "br-paid" drop }
-//	}
+// Manager synchronizes the nftables MAC allowlist and walled-garden IPv4 sets.
+// Base chains and rules are provisioned externally by firewall-billing.sh.
 type Manager struct {
 	Family string // inet
 	Table  string // billing
 	Set    string // mac_paid
-	Iface  string // br-paid (for logging only)
 	NftBin string // /usr/sbin/nft
 	mu     sync.Mutex
 	dryRun bool
 }
 
-func New(family, table, setName, iface string) *Manager {
+func New(family, table, setName, _ string) *Manager {
 	bin, err := exec.LookPath("nft")
 	if err != nil {
 		bin = "/usr/sbin/nft"
@@ -45,35 +33,26 @@ func New(family, table, setName, iface string) *Manager {
 		Family: family,
 		Table:  table,
 		Set:    setName,
-		Iface:  iface,
 		NftBin: bin,
 	}
 }
 
-// SetDryRun is for development on machines without nft.
+// SetDryRun enables logging nft commands without executing them.
 func (m *Manager) SetDryRun(v bool) { m.dryRun = v }
 
-// EnsureSet creates the table+set if missing. Idempotent.
-//
-// We always request the `counter` flag so per-MAC byte/packet counters are
-// available via List/Counters. nft treats `add set` as a no-op if a matching
-// set already exists. If an old install has a set without `counter`, the
-// admin can drop the table (`nft delete table inet billing`) and restart —
-// the new set will then have counters.
+// EnsureSet idempotently creates the table and MAC set with per-element counters,
+// falling back to a plain set when counter sets are unsupported or incompatible.
 func (m *Manager) EnsureSet(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.run(ctx, "add", "table", m.Family, m.Table); err != nil {
 		return fmt.Errorf("ensure table: %w", err)
 	}
-	// First try with counter flag. Falls back to plain set on failure (e.g.,
-	// existing set without counter, very old kernels).
 	if err := m.run(ctx, "add", "set", m.Family, m.Table, m.Set,
 		"{ type ether_addr; counter; }"); err != nil {
 		if isExistsError(err) {
 			return nil
 		}
-		// Retry without counter flag.
 		if err2 := m.run(ctx, "add", "set", m.Family, m.Table, m.Set,
 			"{ type ether_addr; }"); err2 != nil && !isExistsError(err2) {
 			return fmt.Errorf("ensure set: %w", err2)
@@ -82,47 +61,33 @@ func (m *Manager) EnsureSet(ctx context.Context) error {
 	return nil
 }
 
-// Add inserts one MAC. Idempotent.
+// Add inserts one MAC idempotently.
 func (m *Manager) Add(ctx context.Context, mac string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.add(ctx, mac)
-}
-
-func (m *Manager) add(ctx context.Context, mac string) error {
 	if !validMAC(mac) {
 		return fmt.Errorf("invalid mac: %q", mac)
 	}
-	err := m.run(ctx, "add", "element", m.Family, m.Table, m.Set,
-		fmt.Sprintf("{ %s }", mac))
-	if err != nil && isExistsError(err) {
-		return nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.run(ctx, "add", "element", m.Family, m.Table, m.Set, "{ "+mac+" }"); err != nil && !isExistsError(err) {
+		return err
 	}
-	return err
+	return nil
 }
 
-// Remove deletes one MAC. Idempotent (missing element is not an error).
+// Remove deletes one MAC idempotently.
 func (m *Manager) Remove(ctx context.Context, mac string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.remove(ctx, mac)
-}
-
-func (m *Manager) remove(ctx context.Context, mac string) error {
 	if !validMAC(mac) {
 		return fmt.Errorf("invalid mac: %q", mac)
 	}
-	err := m.run(ctx, "delete", "element", m.Family, m.Table, m.Set,
-		fmt.Sprintf("{ %s }", mac))
-	if err != nil && (isNotFoundError(err) || isExistsError(err)) {
-		return nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.run(ctx, "delete", "element", m.Family, m.Table, m.Set, "{ "+mac+" }"); err != nil && !isNotFoundError(err) && !isExistsError(err) {
+		return err
 	}
-	return err
+	return nil
 }
 
-// EnsureWalledGardenSet creates a per-IP allowlist set. Idempotent.
-// Elements are added with a 25h timeout so a stopped resolver gradually drains
-// the set instead of trapping a stale IP forever.
+// EnsureWalledGardenSet idempotently creates an IPv4 allowlist set with element timeouts.
 func (m *Manager) EnsureWalledGardenSet(ctx context.Context, setName string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -136,102 +101,138 @@ func (m *Manager) EnsureWalledGardenSet(ctx context.Context, setName string) err
 	return nil
 }
 
-// AddWalledGardenIPs inserts IPs with a 25h timeout. Idempotent.
+// AddWalledGardenIPs inserts IPs with a 25h timeout idempotently.
 func (m *Manager) AddWalledGardenIPs(ctx context.Context, setName string, ips []string) error {
 	if len(ips) == 0 {
 		return nil
 	}
+	var b strings.Builder
+	b.Grow(4 + len(ips)*28)
+	b.WriteString("{ ")
+	for i, ip := range ips {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(ip)
+		b.WriteString(" timeout 25h")
+	}
+	b.WriteString(" }")
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	parts := make([]string, 0, len(ips))
-	for _, ip := range ips {
-		parts = append(parts, ip+" timeout 25h")
-	}
-	arg := "{ " + strings.Join(parts, ", ") + " }"
-	if err := m.run(ctx, "add", "element", m.Family, m.Table, setName, arg); err != nil {
-		if isExistsError(err) {
-			return nil
-		}
+	if err := m.run(ctx, "add", "element", m.Family, m.Table, setName, b.String()); err != nil && !isExistsError(err) {
 		return err
 	}
 	return nil
 }
 
-// RemoveWalledGardenIPs deletes IPs. Idempotent on missing entries.
+// RemoveWalledGardenIPs deletes IPs idempotently.
 func (m *Manager) RemoveWalledGardenIPs(ctx context.Context, setName string, ips []string) error {
 	if len(ips) == 0 {
 		return nil
 	}
+	var b strings.Builder
+	b.Grow(4 + len(ips)*17)
+	b.WriteString("{ ")
+	for i, ip := range ips {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(ip)
+	}
+	b.WriteString(" }")
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	arg := "{ " + strings.Join(ips, ", ") + " }"
-	if err := m.run(ctx, "delete", "element", m.Family, m.Table, setName, arg); err != nil {
-		if isNotFoundError(err) || isExistsError(err) {
-			return nil
-		}
+	if err := m.run(ctx, "delete", "element", m.Family, m.Table, setName, b.String()); err != nil && !isNotFoundError(err) && !isExistsError(err) {
 		return err
 	}
 	return nil
 }
 
-// Sync rebuilds the set atomically from the given list of MACs.
+// Sync atomically replaces the set contents in a single `nft -f -` transaction.
 func (m *Manager) Sync(ctx context.Context, macs []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.run(ctx, "flush", "set", m.Family, m.Table, m.Set); err != nil {
-		return fmt.Errorf("flush set: %w", err)
-	}
-	if len(macs) == 0 {
-		return nil
-	}
-	// nft accepts comma-separated elements in one shot.
-	parts := make([]string, 0, len(macs))
+
+	var b strings.Builder
+	b.Grow(64 + len(macs)*19)
+	b.WriteString("flush set ")
+	b.WriteString(m.Family)
+	b.WriteByte(' ')
+	b.WriteString(m.Table)
+	b.WriteByte(' ')
+	b.WriteString(m.Set)
+	b.WriteByte('\n')
+
+	count := 0
 	for _, mac := range macs {
 		if !validMAC(mac) {
 			log.Printf("firewall: skip invalid mac %q during sync", mac)
 			continue
 		}
-		parts = append(parts, mac)
+		if count == 0 {
+			b.WriteString("add element ")
+			b.WriteString(m.Family)
+			b.WriteByte(' ')
+			b.WriteString(m.Table)
+			b.WriteByte(' ')
+			b.WriteString(m.Set)
+			b.WriteString(" { ")
+		} else {
+			b.WriteString(", ")
+		}
+		b.WriteString(mac)
+		count++
 	}
-	if len(parts) == 0 {
+	if count > 0 {
+		b.WriteString(" }\n")
+	}
+
+	script := b.String()
+	if m.dryRun {
+		log.Printf("firewall(dry-run): nft -f - <<EOF\n%sEOF", script)
 		return nil
 	}
-	arg := "{ " + strings.Join(parts, ", ") + " }"
-	if err := m.run(ctx, "add", "element", m.Family, m.Table, m.Set, arg); err != nil {
-		return fmt.Errorf("populate set: %w", err)
+	if _, stderr, err := execCmd(ctx, m.NftBin, strings.NewReader(script), false, "-f", "-"); err != nil {
+		return fmt.Errorf("sync set: nft -f -: %w (%s)", err, stderr)
 	}
-	log.Printf("firewall: synced %d MACs into %s/%s/%s", len(parts), m.Family, m.Table, m.Set)
+	if count > 0 {
+		log.Printf("firewall: synced %d MACs into %s/%s/%s", count, m.Family, m.Table, m.Set)
+	}
 	return nil
 }
 
-// MACCounter is the per-MAC byte/packet counter from nftables.
-// Zero values mean either no counter flag on the set or no traffic yet.
+// MACCounter holds per-MAC packet and byte counters.
 type MACCounter struct {
 	Packets uint64
 	Bytes   uint64
 }
 
-// Counters returns the per-MAC counter map. Empty map (not nil) on a set
-// without the counter flag. Errors only on nft exec / json parse failures.
+// Counters returns per-MAC traffic counters, or an empty non-nil map when counters are absent.
 func (m *Manager) Counters(ctx context.Context) (map[string]MACCounter, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.dryRun {
 		return map[string]MACCounter{}, nil
 	}
-	out, err := m.runOut(ctx, "-j", "list", "set", m.Family, m.Table, m.Set)
+	out, stderr, err := execCmd(ctx, m.NftBin, nil, true, "-j", "list", "set", m.Family, m.Table, m.Set)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("nft -j list set %s %s %s: %w (%s)", m.Family, m.Table, m.Set, err, stderr)
 	}
-	return parseCounters(out)
+	return parseCountersBytes(out)
 }
 
-// parseCounters handles both with- and without-counter JSON shapes:
-//
-//	{"set":{"elem":["aa:bb..."]}}                     // no counter
-//	{"set":{"elem":[{"elem":{"val":"aa:bb..","counter":{"packets":..,"bytes":..}}}]}}
+// parseCounters handles both with- and without-counter nftables JSON shapes.
 func parseCounters(j string) (map[string]MACCounter, error) {
 	if j == "" {
+		return map[string]MACCounter{}, nil
+	}
+	return parseCountersBytes([]byte(j))
+}
+
+func parseCountersBytes(b []byte) (map[string]MACCounter, error) {
+	if len(b) == 0 {
 		return map[string]MACCounter{}, nil
 	}
 	var doc struct {
@@ -241,39 +242,47 @@ func parseCounters(j string) (map[string]MACCounter, error) {
 			} `json:"set,omitempty"`
 		} `json:"nftables"`
 	}
-	if err := json.Unmarshal([]byte(j), &doc); err != nil {
+	if err := json.Unmarshal(b, &doc); err != nil {
 		return nil, fmt.Errorf("nft json: %w", err)
 	}
-	out := map[string]MACCounter{}
+	total := 0
+	for _, item := range doc.NFT {
+		if item.Set != nil {
+			total += len(item.Set.Elem)
+		}
+	}
+	out := make(map[string]MACCounter, total)
 	for _, item := range doc.NFT {
 		if item.Set == nil {
 			continue
 		}
 		for _, raw := range item.Set.Elem {
-			// Try plain string first.
-			var s string
-			if err := json.Unmarshal(raw, &s); err == nil {
-				if mac := strings.ToUpper(s); validMAC(mac) {
-					out[mac] = MACCounter{}
+			lead := firstNonSpace(raw)
+			if lead == '"' {
+				var s string
+				if err := json.Unmarshal(raw, &s); err == nil {
+					if mac := strings.ToUpper(s); validMAC(mac) {
+						out[mac] = MACCounter{}
+					}
 				}
 				continue
 			}
-			// Otherwise expect {"elem":{"val":"...","counter":{...}}}
-			var wrap struct {
-				Elem struct {
-					Val     string `json:"val"`
-					Counter struct {
-						Packets uint64 `json:"packets"`
-						Bytes   uint64 `json:"bytes"`
-					} `json:"counter"`
-				} `json:"elem"`
-			}
-			if err := json.Unmarshal(raw, &wrap); err == nil {
-				mac := strings.ToUpper(wrap.Elem.Val)
-				if validMAC(mac) {
-					out[mac] = MACCounter{
-						Packets: wrap.Elem.Counter.Packets,
-						Bytes:   wrap.Elem.Counter.Bytes,
+			if lead == '{' {
+				var wrap struct {
+					Elem struct {
+						Val     string `json:"val"`
+						Counter struct {
+							Packets uint64 `json:"packets"`
+							Bytes   uint64 `json:"bytes"`
+						} `json:"counter"`
+					} `json:"elem"`
+				}
+				if err := json.Unmarshal(raw, &wrap); err == nil {
+					if mac := strings.ToUpper(wrap.Elem.Val); validMAC(mac) {
+						out[mac] = MACCounter{
+							Packets: wrap.Elem.Counter.Packets,
+							Bytes:   wrap.Elem.Counter.Bytes,
+						}
 					}
 				}
 			}
@@ -282,29 +291,41 @@ func parseCounters(j string) (map[string]MACCounter, error) {
 	return out, nil
 }
 
-// List returns currently-present elements in the set (for debugging).
+func firstNonSpace(b []byte) byte {
+	for _, c := range b {
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+			return c
+		}
+	}
+	return 0
+}
+
+// List returns all uppercase MACs currently present in the set.
 func (m *Manager) List(ctx context.Context) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out, err := m.runOut(ctx, "-a", "list", "set", m.Family, m.Table, m.Set)
-	if err != nil {
-		return nil, err
-	}
-	// Parse "elements = { AA:BB:..., CC:... }"
-	open := strings.Index(out, "{")
-	close := strings.LastIndex(out, "}")
-	if open < 0 || close < 0 || close <= open {
+	if m.dryRun {
 		return nil, nil
 	}
-	body := out[open+1 : close]
+	raw, stderr, err := execCmd(ctx, m.NftBin, nil, true, "list", "set", m.Family, m.Table, m.Set)
+	if err != nil {
+		return nil, fmt.Errorf("nft list set %s %s %s: %w (%s)", m.Family, m.Table, m.Set, err, stderr)
+	}
+	out := string(raw)
+	open := strings.IndexByte(out, '{')
+	close := strings.LastIndexByte(out, '}')
+	if open < 0 || close <= open {
+		return nil, nil
+	}
 	var macs []string
-	for _, tok := range strings.Split(body, ",") {
+	for body := out[open+1 : close]; body != ""; {
+		var tok string
+		tok, body, _ = strings.Cut(body, ",")
 		tok = strings.TrimSpace(tok)
 		if tok == "" {
 			continue
 		}
-		// strip "# handle N" comments
-		if idx := strings.Index(tok, " "); idx > 0 {
+		if idx := strings.IndexByte(tok, ' '); idx > 0 {
 			tok = tok[:idx]
 		}
 		if validMAC(tok) {
@@ -314,73 +335,79 @@ func (m *Manager) List(ctx context.Context) ([]string, error) {
 	return macs, nil
 }
 
-// run executes nft with args and returns the stderr-tagged error.
 func (m *Manager) run(ctx context.Context, args ...string) error {
 	if m.dryRun {
 		log.Printf("firewall(dry-run): nft %s", strings.Join(args, " "))
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	// G204 nolint: NftBin is resolved by exec.LookPath at construction time
-	// from a fixed list ("nft" / "/usr/sbin/nft"), never user-controlled. args
-	// are built internally (set/element ops), not from external input.
-	cmd := exec.CommandContext(ctx, m.NftBin, args...) //nolint:gosec
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("nft %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	if _, stderr, err := execCmd(ctx, m.NftBin, nil, false, args...); err != nil {
+		return fmt.Errorf("nft %s: %w (%s)", strings.Join(args, " "), err, stderr)
 	}
 	return nil
 }
 
-func (m *Manager) runOut(ctx context.Context, args ...string) (string, error) {
-	if m.dryRun {
-		return "", nil
-	}
+func execCmd(ctx context.Context, bin string, stdin io.Reader, wantOut bool, args ...string) ([]byte, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, m.NftBin, args...) //nolint:gosec // see run()
+	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec
+	cmd.Stdin = stdin
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	if wantOut {
+		cmd.Stdout = &stdout
+	}
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("nft %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return nil, strings.TrimSpace(stderr.String()), err
 	}
-	return stdout.String(), nil
+	return stdout.Bytes(), "", nil
 }
 
 func isExistsError(err error) bool {
 	if err == nil {
 		return false
 	}
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "file exists") || strings.Contains(s, "already exists")
+	s := err.Error()
+	return containsFold(s, "file exists") || containsFold(s, "already exists")
 }
 
 func isNotFoundError(err error) bool {
 	if err == nil {
 		return false
 	}
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "no such file") || strings.Contains(s, "does not exist") ||
-		strings.Contains(s, "not found")
+	s := err.Error()
+	return containsFold(s, "no such file") || containsFold(s, "does not exist") || containsFold(s, "not found")
+}
+
+func containsFold(s, substr string) bool {
+	n := len(substr)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		if strings.EqualFold(s[i:i+n], substr) {
+			return true
+		}
+	}
+	return false
 }
 
 func validMAC(s string) bool {
 	if len(s) != 17 {
 		return false
 	}
-	for i, c := range s {
-		switch i % 3 {
-		case 0, 1:
-			if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) {
-				return false
-			}
-		case 2:
+	for i := 0; i < 17; i++ {
+		c := s[i]
+		if i%3 == 2 {
 			if c != ':' {
 				return false
 			}
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) {
+			return false
 		}
 	}
 	return true

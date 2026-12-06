@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"router-billing/internal/models"
-
-	_ "modernc.org/sqlite"
 )
 
 //go:embed schema.sql
@@ -27,8 +25,7 @@ func Open(path string) (*DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir db dir: %w", err)
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(on)", path)
-	conn, err := sql.Open("sqlite", dsn)
+	conn, err := sql.Open(SQLiteDriverName, sqliteDSN(path))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -37,16 +34,15 @@ func Open(path string) (*DB, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
-	// SECURITY: DB file contains bcrypt password hashes (admin + users) and
-	// payment data. Clamp it down to owner-only — by default sqlite creates
-	// with the process umask (often 0644). Safe to chmod unconditionally:
-	// no-op when already 0600.
+	// Restrict DB and WAL/SHM files to owner-only (0600) since they store
+	// password hashes and payment records.
 	for _, f := range []string{path, path + "-wal", path + "-shm"} {
 		if _, err := os.Stat(f); err == nil {
 			_ = os.Chmod(f, 0o600)
 		}
 	}
 	if err := runMigrations(conn); err != nil {
+		_ = conn.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	return &DB{conn: conn}, nil
@@ -77,8 +73,7 @@ func scanMAC(row interface{ Scan(...any) error }) (*models.MAC, error) {
 	return &m, nil
 }
 
-// SetMACNotes writes free-text support notes onto a MAC row. v0.82.
-// Caller should length-cap to a reasonable size before calling.
+// SetMACNotes updates the free-text support notes on a MAC row.
 func (d *DB) SetMACNotes(ctx context.Context, mac, notes string) error {
 	_, err := d.conn.ExecContext(ctx,
 		`UPDATE macs SET notes = ?, updated_at = ? WHERE mac = ?`,
@@ -98,20 +93,14 @@ func (d *DB) ListMACs(ctx context.Context) ([]models.MAC, error) {
 	return d.queryMACs(ctx, `SELECT `+macCols+` FROM macs ORDER BY expires_at DESC`)
 }
 
-// ListExpiringMACsWithoutRecentReminder returns active MACs that:
-//   - have a user_id (so we have a phone to text),
-//   - their user has notify_expiry = 1 (default; user can opt out),
-//   - expire within `withinDays` from now (but haven't expired yet),
-//   - haven't received an expiry_reminder audit entry in the last 22 hours
-//     (so a daily loop never double-texts the same user).
-//
-// 22h instead of 24h gives the cron loop +/-1h slack — it's fine if a
-// reminder lands at 09:00 one day and 08:58 the next.
+// ListExpiringMACsWithoutRecentReminder returns active user-owned MACs with
+// notify_expiry=1 that expire within withinDays and have no expiry_reminder
+// audit entry in the last 22 hours (allowing +/-2h daily scheduling jitter).
 func (d *DB) ListExpiringMACsWithoutRecentReminder(ctx context.Context, withinDays int) ([]models.MAC, error) {
 	if withinDays <= 0 {
 		withinDays = 3
 	}
-	rows, err := d.conn.QueryContext(ctx, `
+	return d.queryMACs(ctx, `
 		SELECT `+macCols+` FROM macs m
 		WHERE m.status='active'
 		  AND m.user_id IS NOT NULL
@@ -126,19 +115,6 @@ func (d *DB) ListExpiringMACsWithoutRecentReminder(ctx context.Context, withinDa
 		  )
 		ORDER BY m.expires_at ASC
 		LIMIT 200`, withinDays)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []models.MAC
-	for rows.Next() {
-		m, err := scanMAC(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *m)
-	}
-	return out, rows.Err()
 }
 
 // SearchMACs returns MACs where MAC or label contains q (case-insensitive
@@ -172,6 +148,25 @@ func (d *DB) ListActiveMACs(ctx context.Context) ([]models.MAC, error) {
 
 func (d *DB) ListMACsForUser(ctx context.Context, userID int64) ([]models.MAC, error) {
 	return d.queryMACs(ctx, `SELECT `+macCols+` FROM macs WHERE user_id = ? ORDER BY expires_at DESC`, userID)
+}
+
+// CountMACsByUser returns the number of MAC rows owned by each user_id.
+func (d *DB) CountMACsByUser(ctx context.Context) (map[int64]int, error) {
+	rows, err := d.conn.QueryContext(ctx, `SELECT user_id, COUNT(*) FROM macs WHERE user_id IS NOT NULL GROUP BY user_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]int)
+	for rows.Next() {
+		var uid int64
+		var n int
+		if err := rows.Scan(&uid, &n); err != nil {
+			return nil, err
+		}
+		out[uid] = n
+	}
+	return out, rows.Err()
 }
 
 func (d *DB) queryMACs(ctx context.Context, q string, args ...any) ([]models.MAC, error) {
@@ -332,27 +327,13 @@ func (d *DB) ReplaceMAC(ctx context.Context, userID int64, oldMac, newMac, label
 	return d.GetMAC(ctx, newMac)
 }
 
-// ExpireDueMACs marks expired MACs and returns the ones newly expired.
+// ExpireDueMACs atomically marks due active MACs as expired and returns their addresses.
 func (d *DB) ExpireDueMACs(ctx context.Context) ([]string, error) {
-	rows, err := d.conn.QueryContext(ctx, `SELECT mac FROM macs WHERE status = 'active' AND expires_at <= CURRENT_TIMESTAMP`)
-	if err != nil {
-		return nil, err
-	}
-	var expired []string
-	for rows.Next() {
-		var m string
-		if err := rows.Scan(&m); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		expired = append(expired, m)
-	}
-	rows.Close()
-	if len(expired) == 0 {
-		return nil, nil
-	}
-	_, err = d.conn.ExecContext(ctx, `UPDATE macs SET status = 'expired', updated_at = CURRENT_TIMESTAMP WHERE status = 'active' AND expires_at <= CURRENT_TIMESTAMP`)
-	return expired, err
+	return d.queryStrings(ctx, `
+		UPDATE macs
+		   SET status = 'expired', updated_at = CURRENT_TIMESTAMP
+		 WHERE status = 'active' AND expires_at <= CURRENT_TIMESTAMP
+		 RETURNING mac`)
 }
 
 // ---------- Orders ----------
@@ -428,8 +409,7 @@ type OrderFilter struct {
 	Limit  int    // default 200, cap 1000
 }
 
-// SearchOrders is the legacy 3-arg shim — kept so existing callers don't
-// break. New code should use SearchOrdersFiltered for date-range support.
+// SearchOrders queries orders by substring and status via SearchOrdersFiltered.
 func (d *DB) SearchOrders(ctx context.Context, q, status string, limit int) ([]models.Order, error) {
 	return d.SearchOrdersFiltered(ctx, OrderFilter{Q: q, Status: status, Limit: limit})
 }
@@ -579,9 +559,7 @@ func (d *DB) MarkOrderRefunded(ctx context.Context, orderNo, reason string) (*mo
 	}
 
 	now := time.Now().UTC()
-	// Record the refund reason in the order's trade_no append OR a dedicated
-	// column — but adding a column for one-off use is wasteful. Append to
-	// trade_no with a separator so the original gateway ID survives.
+	// Append refund reason to trade_no while preserving any gateway transaction ID.
 	newTradeNo := o.TradeNo
 	if reason != "" {
 		if newTradeNo != "" {
@@ -595,26 +573,16 @@ func (d *DB) MarkOrderRefunded(ctx context.Context, orderNo, reason string) (*mo
 		return nil, err
 	}
 
-	// Roll back the MAC's expires_at by `days`. If the MAC is gone (deleted
-	// manually) we silently succeed — the order refund still stands.
-	macRow := tx.QueryRowContext(ctx,
-		`SELECT id, mac, label, status, expires_at, user_id, schedule_json, notes, created_at, updated_at
-		 FROM macs WHERE mac = ?`, o.Mac)
-	var m models.MAC
-	var uid sql.NullInt64
-	err = macRow.Scan(&m.ID, &m.Mac, &m.Label, &m.Status, &m.ExpiresAt, &uid, &m.ScheduleJSON, &m.Notes, &m.CreatedAt, &m.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
+	// Roll back the MAC's expires_at by `days`; succeed cleanly if the MAC was deleted.
+	m, err := getMACTx(ctx, tx, o.Mac)
+	if err != nil {
+		return nil, err
+	}
+	if m == nil {
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
 		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if uid.Valid {
-		v := uid.Int64
-		m.UserID = &v
 	}
 
 	newExpiry := m.ExpiresAt.Add(-time.Duration(o.Days) * 24 * time.Hour)
@@ -634,20 +602,12 @@ func (d *DB) MarkOrderRefunded(ctx context.Context, orderNo, reason string) (*mo
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return &m, nil
+	return m, nil
 }
 
-// CancelPendingOrder transitions a `pending` order to `failed`. Used by the
-// programmatic /api/admin/orders/cancel endpoint (v0.52) for cleanup
-// automation that wants to retire stuck orders (gateway didn't respond,
-// customer abandoned, etc.) without waiting for them to drift to `expired`
-// on their own.
-//
-// Atomic — uses UPDATE WHERE status='pending' so a race that just paid
-// the order can't accidentally lose the payment. Returns:
-//   - the order row + nil on success
-//   - nil + sql.ErrNoRows if order_no doesn't exist
-//   - nil + fmt-wrapped status error if the order isn't pending
+// CancelPendingOrder atomically transitions a pending order to failed.
+// Returns the updated order on success, sql.ErrNoRows if orderNo does not exist,
+// or an error if the order is no longer pending.
 func (d *DB) CancelPendingOrder(ctx context.Context, orderNo string) (*models.Order, error) {
 	tx, err := d.conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -683,17 +643,8 @@ func (d *DB) CancelPendingOrder(ctx context.Context, orderNo string) (*models.Or
 	return o, nil
 }
 
-// CancelStalePendingOrders flips every order with status='pending' AND
-// created_at older than `olderThan` to status='failed' in one statement.
-// Returns the number of rows that flipped.
-//
-// Used by v0.55's /api/admin/orders/cancel-stale endpoint for periodic
-// cleanup automation: cron polls hourly with older_than_hours=24 to keep
-// the pending backlog small. Atomic (single UPDATE) so a payment that
-// arrives mid-sweep either wins (status moves to paid before our UPDATE
-// touches it) or loses (we already set it to failed and the payment
-// handler logs the conflict). The status='pending' guard in the WHERE
-// makes the race outcome correct either way.
+// CancelStalePendingOrders atomically transitions all pending orders created
+// more than olderThan ago to failed and returns the count updated.
 func (d *DB) CancelStalePendingOrders(ctx context.Context, olderThan time.Duration) (int, error) {
 	if olderThan <= 0 {
 		return 0, fmt.Errorf("olderThan must be > 0")
@@ -775,47 +726,30 @@ type SessionRecord struct {
 	IsCurrent bool // filled by the handler, not from SQL
 }
 
-// ListActiveSessions returns every unexpired session. Sort: most-recently-
-// expiring last (so the soon-to-die ones surface first).
+// ListActiveSessions returns unexpired sessions ordered by earliest expiry first.
 func (d *DB) ListActiveSessions(ctx context.Context, limit int) ([]SessionRecord, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	rows, err := d.conn.QueryContext(ctx, `
+	return d.querySessionRecords(ctx, `
 		SELECT token, kind, subject, user_id, expires_at
 		FROM sessions
 		WHERE expires_at > CURRENT_TIMESTAMP
 		ORDER BY expires_at ASC
 		LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []SessionRecord
-	for rows.Next() {
-		var s SessionRecord
-		var uid sql.NullInt64
-		if err := rows.Scan(&s.Token, &s.Kind, &s.Subject, &uid, &s.ExpiresAt); err != nil {
-			return nil, err
-		}
-		if uid.Valid {
-			v := uid.Int64
-			s.UserID = &v
-		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
 }
 
-// ListSessionsForUser returns every non-expired session belonging to userID.
-// Sorted by expires_at ascending so the soonest-to-die appears first — same
-// convention as ListActiveSessions, helpful for "review my sessions" pages.
+// ListSessionsForUser returns unexpired user sessions for userID ordered by earliest expiry first.
 func (d *DB) ListSessionsForUser(ctx context.Context, userID int64) ([]SessionRecord, error) {
-	rows, err := d.conn.QueryContext(ctx, `
+	return d.querySessionRecords(ctx, `
 		SELECT token, kind, subject, user_id, expires_at
 		FROM sessions
 		WHERE kind = 'user' AND user_id = ? AND expires_at > CURRENT_TIMESTAMP
 		ORDER BY expires_at ASC`, userID)
+}
+
+func (d *DB) querySessionRecords(ctx context.Context, q string, args ...any) ([]SessionRecord, error) {
+	rows, err := d.conn.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -995,24 +929,26 @@ func (d *DB) ConfirmUserTOTP(ctx context.Context, userID int64) error {
 	return err
 }
 
-// ClearUserTOTP turns 2FA off and wipes any half-enrolled pending secret.
-// Also clears backup codes AND trusted devices so a future enrollment
-// starts from a clean slate — and so an admin reset doesn't leave behind
-// trust-tokens that would bypass the next enrollment.
+// ClearUserTOTP disables 2FA and removes all backup codes and trusted devices
+// for userID atomically in a single transaction.
 func (d *DB) ClearUserTOTP(ctx context.Context, userID int64) error {
-	if _, err := d.conn.ExecContext(ctx,
+	tx, err := d.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE users SET totp_secret = '', totp_pending = '', updated_at = ? WHERE id = ?`,
 		time.Now().UTC(), userID); err != nil {
 		return err
 	}
-	if err := d.ClearBackupCodes(ctx, userID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM user_backup_codes WHERE user_id = ?`, userID); err != nil {
 		return err
 	}
-	return d.DeleteAllTrustedDevices(ctx, userID)
-}
-
-func (d *DB) ListUsers(ctx context.Context, limit int) ([]models.User, error) {
-	return d.SearchUsers(ctx, "", limit)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM user_trusted_devices WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SearchUsers returns users whose phone CONTAINS the query string.
@@ -1053,15 +989,14 @@ func (d *DB) SuspendUser(ctx context.Context, id int64, suspended bool) error {
 	_, err := d.conn.ExecContext(ctx,
 		`UPDATE users SET suspended = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, v, id)
 	if err == nil && suspended {
-		// also drop the user's active sessions so a suspended user can't keep using the app
-		_, _ = d.conn.ExecContext(ctx, `DELETE FROM sessions WHERE kind='user' AND user_id = ?`, id)
+		_, _ = d.DeleteSessionsByUserID(ctx, id)
 	}
 	return err
 }
 
 // DeleteUser removes a user. macs.user_id / orders.user_id are SET NULL by FK.
 func (d *DB) DeleteUser(ctx context.Context, id int64) error {
-	_, _ = d.conn.ExecContext(ctx, `DELETE FROM sessions WHERE kind='user' AND user_id = ?`, id)
+	_, _ = d.DeleteSessionsByUserID(ctx, id)
 	_, err := d.conn.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
 	return err
 }
@@ -1183,12 +1118,22 @@ func (d *DB) ReplaceBackupCodes(ctx context.Context, userID int64, hashes []stri
 	return tx.Commit()
 }
 
-// ListBackupCodes returns every row for userID (both used and unused), newest
-// last. Used by the /user/2fa page to show "N remaining".
+// ListBackupCodes returns all backup codes (used and unused) for userID ordered by ID.
 func (d *DB) ListBackupCodes(ctx context.Context, userID int64) ([]models.BackupCode, error) {
-	rows, err := d.conn.QueryContext(ctx,
+	return d.queryBackupCodes(ctx,
 		`SELECT id, user_id, code_hash, used_at, created_at FROM user_backup_codes
 		 WHERE user_id = ? ORDER BY id ASC`, userID)
+}
+
+// UnusedBackupCodes returns unconsumed backup codes for userID ordered by ID.
+func (d *DB) UnusedBackupCodes(ctx context.Context, userID int64) ([]models.BackupCode, error) {
+	return d.queryBackupCodes(ctx,
+		`SELECT id, user_id, code_hash, used_at, created_at FROM user_backup_codes
+		 WHERE user_id = ? AND used_at IS NULL ORDER BY id ASC`, userID)
+}
+
+func (d *DB) queryBackupCodes(ctx context.Context, q string, args ...any) ([]models.BackupCode, error) {
+	rows, err := d.conn.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1203,27 +1148,6 @@ func (d *DB) ListBackupCodes(ctx context.Context, userID int64) ([]models.Backup
 		if used.Valid {
 			t := used.Time
 			b.UsedAt = &t
-		}
-		out = append(out, b)
-	}
-	return out, rows.Err()
-}
-
-// UnusedBackupCodes returns rows where used_at IS NULL. Used during verify.
-func (d *DB) UnusedBackupCodes(ctx context.Context, userID int64) ([]models.BackupCode, error) {
-	rows, err := d.conn.QueryContext(ctx,
-		`SELECT id, user_id, code_hash, used_at, created_at FROM user_backup_codes
-		 WHERE user_id = ? AND used_at IS NULL ORDER BY id ASC`, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []models.BackupCode
-	for rows.Next() {
-		var b models.BackupCode
-		var used sql.NullTime
-		if err := rows.Scan(&b.ID, &b.UserID, &b.CodeHash, &used, &b.CreatedAt); err != nil {
-			return nil, err
 		}
 		out = append(out, b)
 	}
@@ -1293,19 +1217,12 @@ func (d *DB) GetActivePasswordReset(ctx context.Context, userID int64) (*models.
 	return &r, nil
 }
 
-// BumpPasswordResetAttempts atomically increments attempts. Returns the new
-// count so the caller can decide to expire the code (>= maxAttempts) and
-// audit-log the failure.
+// BumpPasswordResetAttempts atomically increments attempts and returns the updated count.
 func (d *DB) BumpPasswordResetAttempts(ctx context.Context, id int64) (int, error) {
-	if _, err := d.conn.ExecContext(ctx,
-		`UPDATE password_resets SET attempts = attempts + 1 WHERE id = ?`, id); err != nil {
-		return 0, err
-	}
 	var n int
-	if err := d.conn.QueryRowContext(ctx, `SELECT attempts FROM password_resets WHERE id = ?`, id).Scan(&n); err != nil {
-		return 0, err
-	}
-	return n, nil
+	err := d.conn.QueryRowContext(ctx,
+		`UPDATE password_resets SET attempts = attempts + 1 WHERE id = ? RETURNING attempts`, id).Scan(&n)
+	return n, err
 }
 
 // DeletePasswordReset removes the row by primary key. Used on success and
@@ -1323,6 +1240,13 @@ func (d *DB) PurgeExpiredPasswordResets(ctx context.Context) error {
 
 // ---------- Sightings ----------
 
+// SightingInput holds one device observation for batch upsert.
+type SightingInput struct {
+	MAC      string
+	IP       string
+	Hostname string
+}
+
 func (d *DB) UpsertSighting(ctx context.Context, mac, ip, hostname string) error {
 	now := time.Now().UTC()
 	_, err := d.conn.ExecContext(ctx,
@@ -1335,9 +1259,36 @@ func (d *DB) UpsertSighting(ctx context.Context, mac, ip, hostname string) error
 	return err
 }
 
-// GetSightingForMAC returns the latest sighting row for a single MAC, or
-// nil if the network detector has never seen it. Used by the v0.48 MAC
-// detail page (v0.73) to show "last online: 2 hours ago at 192.168.5.42".
+// UpsertSightings records multiple device sightings in a single transaction.
+func (d *DB) UpsertSightings(ctx context.Context, items []SightingInput) error {
+	if len(items) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	tx, err := d.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO device_sightings (mac, last_ip, hostname, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(mac) DO UPDATE SET
+		   last_ip = excluded.last_ip,
+		   hostname = CASE WHEN excluded.hostname != '' THEN excluded.hostname ELSE device_sightings.hostname END,
+		   last_seen = excluded.last_seen`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, it := range items {
+		if _, err := stmt.ExecContext(ctx, it.MAC, it.IP, it.Hostname, now, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// GetSightingForMAC returns the latest network sighting for mac, or nil if unseen.
 func (d *DB) GetSightingForMAC(ctx context.Context, mac string) (*models.Sighting, error) {
 	row := d.conn.QueryRowContext(ctx,
 		`SELECT mac, last_ip, hostname, first_seen, last_seen FROM device_sightings WHERE mac = ?`,
@@ -1391,27 +1342,25 @@ type Stats struct {
 
 func (d *DB) Stats(ctx context.Context) (Stats, error) {
 	var s Stats
-	queries := []struct {
-		q   string
-		out *int
-	}{
-		{`SELECT COUNT(*) FROM macs`, &s.Total},
-		{`SELECT COUNT(*) FROM macs WHERE status='active' AND expires_at > CURRENT_TIMESTAMP`, &s.Active},
-		{`SELECT COUNT(*) FROM macs WHERE status IN ('expired','blocked') OR expires_at <= CURRENT_TIMESTAMP`, &s.Expired},
-		{`SELECT COALESCE(SUM(amount_cents),0) FROM orders WHERE status='paid'`, &s.RevenueCents},
-		{`SELECT COUNT(*) FROM users`, &s.Users},
-	}
-	for _, q := range queries {
-		if err := d.conn.QueryRowContext(ctx, q.q).Scan(q.out); err != nil {
-			return s, err
-		}
-	}
-	return s, nil
+	err := d.conn.QueryRowContext(ctx, `
+		SELECT
+		  m.total,
+		  m.active,
+		  m.expired,
+		  (SELECT COALESCE(SUM(amount_cents),0) FROM orders WHERE status='paid'),
+		  (SELECT COUNT(*) FROM users)
+		FROM (
+		  SELECT
+		    COUNT(*) AS total,
+		    COALESCE(SUM(CASE WHEN status='active' AND expires_at > CURRENT_TIMESTAMP THEN 1 ELSE 0 END), 0) AS active,
+		    COALESCE(SUM(CASE WHEN status IN ('expired','blocked') OR expires_at <= CURRENT_TIMESTAMP THEN 1 ELSE 0 END), 0) AS expired
+		  FROM macs
+		) m`).Scan(&s.Total, &s.Active, &s.Expired, &s.RevenueCents, &s.Users)
+	return s, err
 }
 
-// AdminDigestStats is the count set the daily admin-digest SMS embeds.
-// Yesterday's revenue (00:00 yesterday UTC .. 00:00 today UTC) + today's
-// failed-order count + count of MACs expiring within the next 3 days.
+// AdminDigestStats summarizes yesterday's paid revenue/orders, MACs expiring
+// within 3 days, and today's failed orders for the daily admin SMS digest.
 type AdminDigestStats struct {
 	YesterdayRevenueCents int
 	YesterdayPaidOrders   int
@@ -1421,38 +1370,23 @@ type AdminDigestStats struct {
 
 func (d *DB) AdminDigestStats(ctx context.Context) (AdminDigestStats, error) {
 	var s AdminDigestStats
-	queries := []struct {
-		q   string
-		out *int
-	}{
-		{`SELECT COALESCE(SUM(amount_cents),0) FROM orders
-		   WHERE status='paid'
-		     AND paid_at >= datetime('now','start of day','-1 day')
-		     AND paid_at <  datetime('now','start of day')`, &s.YesterdayRevenueCents},
-		{`SELECT COUNT(*) FROM orders
-		   WHERE status='paid'
-		     AND paid_at >= datetime('now','start of day','-1 day')
-		     AND paid_at <  datetime('now','start of day')`, &s.YesterdayPaidOrders},
-		{`SELECT COUNT(*) FROM macs
-		   WHERE status='active'
-		     AND expires_at > CURRENT_TIMESTAMP
-		     AND expires_at < datetime('now','+3 days')`, &s.ExpiringWithin3Days},
-		{`SELECT COUNT(*) FROM orders
-		   WHERE status='failed'
-		     AND created_at >= datetime('now','start of day')`, &s.FailedOrdersToday},
-	}
-	for _, q := range queries {
-		if err := d.conn.QueryRowContext(ctx, q.q).Scan(q.out); err != nil {
-			return s, err
-		}
-	}
-	return s, nil
+	err := d.conn.QueryRowContext(ctx, `
+		SELECT
+		  y.rev,
+		  y.cnt,
+		  (SELECT COUNT(*) FROM macs WHERE status='active' AND expires_at > CURRENT_TIMESTAMP AND expires_at < datetime('now','+3 days')),
+		  (SELECT COUNT(*) FROM orders WHERE status='failed' AND created_at >= datetime('now','start of day'))
+		FROM (
+		  SELECT COALESCE(SUM(amount_cents),0) AS rev, COUNT(*) AS cnt
+		  FROM orders
+		  WHERE status='paid'
+		    AND paid_at >= datetime('now','start of day','-1 day')
+		    AND paid_at <  datetime('now','start of day')
+		) y`).Scan(&s.YesterdayRevenueCents, &s.YesterdayPaidOrders, &s.ExpiringWithin3Days, &s.FailedOrdersToday)
+	return s, err
 }
 
-// DashboardSnapshot is a roll-up tailored for /admin/dashboard. Fits in
-// one SQL round-trip per stat so the page renders fast even on a low-end
-// router. All counts are best-effort — errors are returned but the
-// caller decides whether to swallow them.
+// DashboardSnapshot aggregates revenue, order, user, MAC, and session metrics for /admin/dashboard.
 type DashboardSnapshot struct {
 	TodayRevenueCents   int
 	TodayPaidOrders     int
@@ -1463,10 +1397,7 @@ type DashboardSnapshot struct {
 	Month30RevenueCents int // last 30 days
 	Month30PaidOrders   int
 	Month30NewUsers     int
-	// Previous-period counters for month-over-month delta. The window is
-	// days -60 .. -30 from now, exclusive of the current Month30 window so
-	// no double-counting. Used by /admin/dashboard to render "+12% vs
-	// prev 30d" pills next to the Month30* values.
+	// Days -60 .. -30 (exclusive of current Month30 window) for MoM comparison.
 	PrevMonth30RevenueCents int
 	PrevMonth30PaidOrders   int
 	PrevMonth30NewUsers     int
@@ -1475,80 +1406,73 @@ type DashboardSnapshot struct {
 
 func (d *DB) DashboardSnapshot(ctx context.Context) (DashboardSnapshot, error) {
 	var s DashboardSnapshot
-	// Use datetime comparisons against start-of-day so the format that
-	// modernc.org/sqlite writes for time.Time (RFC3339-ish with timezone
-	// offset) isn't tripped up by the date() function's expectation of a
-	// plain YYYY-MM-DD prefix.
-	queries := []struct {
-		q   string
-		out *int
-	}{
-		{`SELECT COALESCE(SUM(amount_cents),0) FROM orders WHERE status='paid' AND paid_at >= datetime('now','start of day')`, &s.TodayRevenueCents},
-		{`SELECT COUNT(*) FROM orders WHERE status='paid' AND paid_at >= datetime('now','start of day')`, &s.TodayPaidOrders},
-		{`SELECT COUNT(*) FROM users WHERE created_at >= datetime('now','start of day')`, &s.TodayNewUsers},
-		{`SELECT COUNT(*) FROM macs WHERE created_at >= datetime('now','start of day')`, &s.TodayNewMACs},
-		{`SELECT COALESCE(SUM(amount_cents),0) FROM orders WHERE status='paid' AND paid_at >= datetime('now','-7 days')`, &s.Week7RevenueCents},
-		{`SELECT COUNT(*) FROM orders WHERE status='paid' AND paid_at >= datetime('now','-7 days')`, &s.Week7PaidOrders},
-		{`SELECT COALESCE(SUM(amount_cents),0) FROM orders WHERE status='paid' AND paid_at >= datetime('now','-30 days')`, &s.Month30RevenueCents},
-		{`SELECT COUNT(*) FROM orders WHERE status='paid' AND paid_at >= datetime('now','-30 days')`, &s.Month30PaidOrders},
-		{`SELECT COUNT(*) FROM users WHERE created_at >= datetime('now','-30 days')`, &s.Month30NewUsers},
-		// Previous-period window: -60d .. -30d. Exclusive on the upper
-		// edge so the current Month30 window doesn't overlap. SQLite's
-		// `datetime('now','-30 days')` is the boundary both windows share.
-		{`SELECT COALESCE(SUM(amount_cents),0) FROM orders WHERE status='paid' AND paid_at >= datetime('now','-60 days') AND paid_at < datetime('now','-30 days')`, &s.PrevMonth30RevenueCents},
-		{`SELECT COUNT(*) FROM orders WHERE status='paid' AND paid_at >= datetime('now','-60 days') AND paid_at < datetime('now','-30 days')`, &s.PrevMonth30PaidOrders},
-		{`SELECT COUNT(*) FROM users WHERE created_at >= datetime('now','-60 days') AND created_at < datetime('now','-30 days')`, &s.PrevMonth30NewUsers},
-		{`SELECT COUNT(*) FROM sessions WHERE expires_at > CURRENT_TIMESTAMP`, &s.ActiveSessions},
-	}
-	for _, q := range queries {
-		if err := d.conn.QueryRowContext(ctx, q.q).Scan(q.out); err != nil {
-			return s, err
-		}
-	}
-	return s, nil
+	err := d.conn.QueryRowContext(ctx, `
+		WITH
+		o AS (
+		  SELECT
+		    COALESCE(SUM(CASE WHEN paid_at >= datetime('now','start of day') THEN amount_cents ELSE 0 END), 0) AS today_rev,
+		    COALESCE(SUM(CASE WHEN paid_at >= datetime('now','start of day') THEN 1 ELSE 0 END), 0)            AS today_cnt,
+		    COALESCE(SUM(CASE WHEN paid_at >= datetime('now','-7 days') THEN amount_cents ELSE 0 END), 0)      AS w7_rev,
+		    COALESCE(SUM(CASE WHEN paid_at >= datetime('now','-7 days') THEN 1 ELSE 0 END), 0)                 AS w7_cnt,
+		    COALESCE(SUM(CASE WHEN paid_at >= datetime('now','-30 days') THEN amount_cents ELSE 0 END), 0)     AS m30_rev,
+		    COALESCE(SUM(CASE WHEN paid_at >= datetime('now','-30 days') THEN 1 ELSE 0 END), 0)                AS m30_cnt,
+		    COALESCE(SUM(CASE WHEN paid_at < datetime('now','-30 days') THEN amount_cents ELSE 0 END), 0)      AS prev30_rev,
+		    COALESCE(SUM(CASE WHEN paid_at < datetime('now','-30 days') THEN 1 ELSE 0 END), 0)                 AS prev30_cnt
+		  FROM orders
+		  WHERE status = 'paid' AND paid_at >= datetime('now','-60 days')
+		),
+		u AS (
+		  SELECT
+		    COALESCE(SUM(CASE WHEN created_at >= datetime('now','start of day') THEN 1 ELSE 0 END), 0) AS today_u,
+		    COALESCE(SUM(CASE WHEN created_at >= datetime('now','-30 days') THEN 1 ELSE 0 END), 0)     AS m30_u,
+		    COALESCE(SUM(CASE WHEN created_at < datetime('now','-30 days') THEN 1 ELSE 0 END), 0)      AS prev30_u
+		  FROM users
+		  WHERE created_at >= datetime('now','-60 days')
+		)
+		SELECT
+		  o.today_rev, o.today_cnt, u.today_u,
+		  (SELECT COUNT(*) FROM macs WHERE created_at >= datetime('now','start of day')),
+		  o.w7_rev, o.w7_cnt,
+		  o.m30_rev, o.m30_cnt, u.m30_u,
+		  o.prev30_rev, o.prev30_cnt, u.prev30_u,
+		  (SELECT COUNT(*) FROM sessions WHERE expires_at > CURRENT_TIMESTAMP)
+		FROM o, u`).Scan(
+		&s.TodayRevenueCents, &s.TodayPaidOrders, &s.TodayNewUsers, &s.TodayNewMACs,
+		&s.Week7RevenueCents, &s.Week7PaidOrders,
+		&s.Month30RevenueCents, &s.Month30PaidOrders, &s.Month30NewUsers,
+		&s.PrevMonth30RevenueCents, &s.PrevMonth30PaidOrders, &s.PrevMonth30NewUsers,
+		&s.ActiveSessions,
+	)
+	return s, err
 }
 
-// AttentionCounts surfaces things admin should probably look at.
-// Empty counts → green; non-zero → render highlighted in the dashboard.
+// AttentionCounts holds operational alert counters surfaced on the admin UI and /api/admin/health.
 type AttentionCounts struct {
-	ExpiringSoon   int // active MACs whose expiry is < 7 days from now
-	StalePending   int // orders still pending after 10 min
+	ExpiringSoon   int // active MACs expiring within 7 days
+	StalePending   int // pending orders older than 10 minutes
 	SuspendedUsers int
-	FailedToday    int // orders with status='failed' created today
-	// v0.59 additions: observability tables. Non-zero means the operator
-	// should look at /admin/sms-log or /admin/webhook-log respectively.
-	SMSFailures24h     int // sms_log rows with success=0 in the last 24h
-	WebhookFailures24h int // webhook_deliveries rows with success=0 in the last 24h
+	FailedToday    int // orders marked failed today (UTC)
+	// 24-hour delivery failure counts surfaced on /admin/dashboard and /api/admin/health.
+	SMSFailures24h     int
+	WebhookFailures24h int
 }
 
 func (d *DB) Attention(ctx context.Context) (AttentionCounts, error) {
 	var a AttentionCounts
-	queries := []struct {
-		q   string
-		out *int
-	}{
-		{`SELECT COUNT(*) FROM macs WHERE status='active' AND expires_at > CURRENT_TIMESTAMP AND expires_at < datetime('now','+7 days')`, &a.ExpiringSoon},
-		{`SELECT COUNT(*) FROM orders WHERE status='pending' AND created_at < datetime('now','-10 minutes')`, &a.StalePending},
-		{`SELECT COUNT(*) FROM users WHERE suspended = 1`, &a.SuspendedUsers},
-		{`SELECT COUNT(*) FROM orders WHERE status='failed' AND date(created_at) = date('now')`, &a.FailedToday},
-		// v0.59: 24h failure windows on the observability tables. Use
-		// sent_at since CURRENT_TIMESTAMP is what the DEFAULT computes —
-		// matches what the rows actually carry.
-		{`SELECT COUNT(*) FROM sms_log WHERE success = 0 AND sent_at >= datetime('now','-1 day')`, &a.SMSFailures24h},
-		{`SELECT COUNT(*) FROM webhook_deliveries WHERE success = 0 AND sent_at >= datetime('now','-1 day')`, &a.WebhookFailures24h},
-	}
-	for _, q := range queries {
-		if err := d.conn.QueryRowContext(ctx, q.q).Scan(q.out); err != nil {
-			return a, err
-		}
-	}
-	return a, nil
+	err := d.conn.QueryRowContext(ctx, `
+		SELECT
+		  (SELECT COUNT(*) FROM macs WHERE status='active' AND expires_at > CURRENT_TIMESTAMP AND expires_at < datetime('now','+7 days')),
+		  (SELECT COUNT(*) FROM orders WHERE status='pending' AND created_at < datetime('now','-10 minutes')),
+		  (SELECT COUNT(*) FROM users WHERE suspended = 1),
+		  (SELECT COUNT(*) FROM orders WHERE status='failed' AND date(created_at) = date('now')),
+		  (SELECT COUNT(*) FROM sms_log WHERE success = 0 AND sent_at >= datetime('now','-1 day')),
+		  (SELECT COUNT(*) FROM webhook_deliveries WHERE success = 0 AND sent_at >= datetime('now','-1 day'))`).Scan(
+		&a.ExpiringSoon, &a.StalePending, &a.SuspendedUsers, &a.FailedToday, &a.SMSFailures24h, &a.WebhookFailures24h,
+	)
+	return a, err
 }
 
-// Total returns the sum of all attention counts (for the badge in the navbar).
-// v0.59 NOTE: deliberately leaves the SMS/Webhook failure counters out of
-// the total — they're observability noise that shouldn't drive the
-// nav-bar red dot. The dashboard renders them as their own dedicated chips.
+// Total sums primary navbar badge counts (excludes 24h SMS/webhook failure counters, which render separately).
 func (a AttentionCounts) Total() int {
 	return a.ExpiringSoon + a.StalePending + a.SuspendedUsers + a.FailedToday
 }
@@ -1620,7 +1544,7 @@ func scanVoucher(row interface{ Scan(...any) error }) (*models.Voucher, error) {
 	return &v, nil
 }
 
-// CreateVoucher inserts one voucher. Returns ErrVoucherExists on duplicate code.
+// CreateVoucher inserts one voucher row.
 func (d *DB) CreateVoucher(ctx context.Context, code string, days int, label, batch string, expiresAt *time.Time) (*models.Voucher, error) {
 	var expr any
 	if expiresAt != nil {
@@ -1677,10 +1601,7 @@ func (d *DB) ListVouchers(ctx context.Context, batch string, limit int) ([]model
 	return out, rows.Err()
 }
 
-// VoucherBatchStat is one row in the /admin/vouchers batch-summary table.
-// Each batch label tracks how many vouchers it holds, how many are still
-// usable, how many got redeemed (with total revenue if a price were set —
-// vouchers don't track price today, only days).
+// VoucherBatchStat summarizes voucher counts by batch label for /admin/vouchers.
 type VoucherBatchStat struct {
 	Batch    string
 	Total    int
@@ -1721,20 +1642,7 @@ func (d *DB) VoucherBatchStats(ctx context.Context) ([]VoucherBatchStat, error) 
 		if err := rows.Scan(&s.Batch, &s.Total, &s.Unused, &s.Redeemed, &s.Revoked, &s.Expired, &createdStr); err != nil {
 			return nil, err
 		}
-		// modernc.org/sqlite writes time.Time as RFC3339 with a +00:00
-		// offset. Try the canonical layouts in order.
-		for _, layout := range []string{
-			time.RFC3339Nano,
-			time.RFC3339,
-			"2006-01-02 15:04:05.999999999-07:00",
-			"2006-01-02 15:04:05-07:00",
-			"2006-01-02 15:04:05",
-		} {
-			if t, err := time.Parse(layout, createdStr); err == nil {
-				s.Created = t
-				break
-			}
-		}
+		s.Created = parseSQLiteTime(createdStr)
 		out = append(out, s)
 	}
 	return out, rows.Err()
@@ -1823,45 +1731,29 @@ var (
 
 // ---------- Stats history ----------
 
-func (d *DB) UpsertStatsDaily(ctx context.Context, day string, s Stats) error {
-	now := time.Now().UTC()
-	_, err := d.conn.ExecContext(ctx,
-		`INSERT INTO stats_daily (day, mac_total, mac_active, users_total, revenue_cents, paid_orders, snapshot_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(day) DO UPDATE SET
-		   mac_total = excluded.mac_total,
-		   mac_active = excluded.mac_active,
-		   users_total = excluded.users_total,
-		   revenue_cents = excluded.revenue_cents,
-		   paid_orders = excluded.paid_orders,
-		   snapshot_at = excluded.snapshot_at`,
-		day, s.Total, s.Active, s.Users, s.RevenueCents, 0, now)
-	return err
-}
-
-// SnapshotToday computes current stats and upserts a row for today (UTC).
+// SnapshotToday computes current stats and upserts a row for today (UTC) in a single statement.
 func (d *DB) SnapshotToday(ctx context.Context) error {
-	s, err := d.Stats(ctx)
-	if err != nil {
-		return err
-	}
-	// paid_orders for today
-	var paidToday int
-	_ = d.conn.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM orders WHERE status='paid' AND date(paid_at) = date('now')`).Scan(&paidToday)
-	day := time.Now().UTC().Format("2006-01-02")
 	now := time.Now().UTC()
-	_, err = d.conn.ExecContext(ctx,
-		`INSERT INTO stats_daily (day, mac_total, mac_active, users_total, revenue_cents, paid_orders, snapshot_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(day) DO UPDATE SET
-		   mac_total = excluded.mac_total,
-		   mac_active = excluded.mac_active,
-		   users_total = excluded.users_total,
-		   revenue_cents = excluded.revenue_cents,
-		   paid_orders = excluded.paid_orders,
-		   snapshot_at = excluded.snapshot_at`,
-		day, s.Total, s.Active, s.Users, s.RevenueCents, paidToday, now)
+	day := now.Format("2006-01-02")
+	_, err := d.conn.ExecContext(ctx, `
+		INSERT INTO stats_daily (day, mac_total, mac_active, users_total, revenue_cents, paid_orders, snapshot_at)
+		VALUES (
+		  ?,
+		  (SELECT COUNT(*) FROM macs),
+		  (SELECT COUNT(*) FROM macs WHERE status='active' AND expires_at > CURRENT_TIMESTAMP),
+		  (SELECT COUNT(*) FROM users),
+		  (SELECT COALESCE(SUM(amount_cents),0) FROM orders WHERE status='paid'),
+		  (SELECT COUNT(*) FROM orders WHERE status='paid' AND date(paid_at) = date('now')),
+		  ?
+		)
+		ON CONFLICT(day) DO UPDATE SET
+		  mac_total = excluded.mac_total,
+		  mac_active = excluded.mac_active,
+		  users_total = excluded.users_total,
+		  revenue_cents = excluded.revenue_cents,
+		  paid_orders = excluded.paid_orders,
+		  snapshot_at = excluded.snapshot_at`,
+		day, now)
 	return err
 }
 
@@ -1930,12 +1822,6 @@ func (d *DB) DeletePlan(ctx context.Context, key string) error {
 	return err
 }
 
-func (d *DB) CountPlans(ctx context.Context) (int, error) {
-	var n int
-	err := d.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM plans`).Scan(&n)
-	return n, err
-}
-
 // ---------- Audit log ----------
 
 type AuditEntry struct {
@@ -1971,7 +1857,7 @@ type AuditFilter struct {
 	Actor  string // substring (LIKE %s%)
 	Action string // exact match
 	Target string // substring
-	Q      string // substring on detail (v0.54)
+	Q      string // substring match on detail
 	Since  string // YYYY-MM-DD (inclusive)
 	Until  string // YYYY-MM-DD (inclusive)
 	Limit  int
@@ -2027,23 +1913,9 @@ func (d *DB) SearchAudit(ctx context.Context, f AuditFilter) ([]AuditEntry, erro
 	return out, rows.Err()
 }
 
-// DistinctAuditActions returns the unique actions present in the log (for
-// populating the filter dropdown).
+// DistinctAuditActions returns sorted distinct actions recorded in audit_log.
 func (d *DB) DistinctAuditActions(ctx context.Context) ([]string, error) {
-	rows, err := d.conn.QueryContext(ctx, `SELECT DISTINCT action FROM audit_log ORDER BY action`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var a string
-		if err := rows.Scan(&a); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
+	return d.queryStrings(ctx, `SELECT DISTINCT action FROM audit_log ORDER BY action`)
 }
 
 // AuditActionTotal is one row of "this action happened N times in the
@@ -2085,40 +1957,16 @@ func (d *DB) CountAuditActionsByDate(ctx context.Context, since, until string) (
 	return out, rows.Err()
 }
 
-// DistinctAuditActors returns the unique actors present in the log,
-// sorted. Used by the /admin/audit page's actor input as a datalist
-// autocomplete source so operators don't have to remember the exact
-// "user:13800138000" vs "admin:foo" formatting.
-//
-// Capped at 500 to keep the dropdown manageable on installs with a
-// long history (each registered user can show up as their own actor).
+// DistinctAuditActors returns up to 500 sorted distinct actors recorded in audit_log.
 func (d *DB) DistinctAuditActors(ctx context.Context) ([]string, error) {
-	rows, err := d.conn.QueryContext(ctx, `SELECT DISTINCT actor FROM audit_log ORDER BY actor LIMIT 500`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var a string
-		if err := rows.Scan(&a); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
+	return d.queryStrings(ctx, `SELECT DISTINCT actor FROM audit_log ORDER BY actor LIMIT 500`)
 }
 
 func (d *DB) PurgeAuditLog(ctx context.Context, keep int) error {
-	if keep <= 0 {
-		keep = 10000
-	}
-	_, err := d.conn.ExecContext(ctx,
-		`DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT ?)`, keep)
-	return err
+	return d.purgeKeepLatestByID(ctx, "audit_log", keep)
 }
 
-// SMSLogEntry is one row in sms_log. Returned by RecentSMSLogs.
+// SMSLogEntry represents one row in sms_log.
 type SMSLogEntry struct {
 	ID       int64
 	SentAt   time.Time
@@ -2129,14 +1977,7 @@ type SMSLogEntry struct {
 	ErrorMsg string
 }
 
-// LogSMS writes one row to sms_log. The caller should normally go through
-// App.SendSMS which handles both delivery + logging in one place — but
-// LogSMS itself is exposed so a future provider that batches sends can
-// log multiple rows from one call.
-//
-// Best-effort: a write error is swallowed (logged on stderr at the call
-// site) since failing to log shouldn't reverse a successful (or failed)
-// real-world send. Returns an error so callers that DO care can act.
+// LogSMS inserts one delivery attempt into sms_log. Callers normally use App.SendSMS.
 func (d *DB) LogSMS(ctx context.Context, provider, phone, message string, success bool, errMsg string) error {
 	successInt := 0
 	if success {
@@ -2158,8 +1999,7 @@ type SMSLogFilter struct {
 	Limit      int    // default 100, cap 1000
 }
 
-// RecentSMSLogs is the zero-filter shortcut — keeps the v0.43 caller call
-// site small.
+// RecentSMSLogs returns the most recent sms_log entries up to limit.
 func (d *DB) RecentSMSLogs(ctx context.Context, limit int) ([]SMSLogEntry, error) {
 	return d.SearchSMSLogs(ctx, SMSLogFilter{Limit: limit})
 }
@@ -2205,34 +2045,15 @@ func (d *DB) SearchSMSLogs(ctx context.Context, f SMSLogFilter) ([]SMSLogEntry, 
 			return nil, err
 		}
 		e.Success = success == 1
-		// modernc.org/sqlite returns DATETIME as TEXT for some operations;
-		// be permissive about the layout.
-		for _, layout := range []string{
-			time.RFC3339Nano,
-			time.RFC3339,
-			"2006-01-02 15:04:05.999999999-07:00",
-			"2006-01-02 15:04:05-07:00",
-			"2006-01-02 15:04:05",
-		} {
-			if t, perr := time.Parse(layout, sentStr); perr == nil {
-				e.SentAt = t
-				break
-			}
-		}
+		e.SentAt = parseSQLiteTime(sentStr)
 		out = append(out, e)
 	}
 	return out, rows.Err()
 }
 
-// PurgeSMSLog trims sms_log to the most recent `keep` rows. Matches the
-// audit_log pattern + cap (default 10_000 if keep<=0).
+// PurgeSMSLog trims sms_log to the most recent keep rows (default 10000).
 func (d *DB) PurgeSMSLog(ctx context.Context, keep int) error {
-	if keep <= 0 {
-		keep = 10000
-	}
-	_, err := d.conn.ExecContext(ctx,
-		`DELETE FROM sms_log WHERE id NOT IN (SELECT id FROM sms_log ORDER BY id DESC LIMIT ?)`, keep)
-	return err
+	return d.purgeKeepLatestByID(ctx, "sms_log", keep)
 }
 
 // WebhookDeliveryEntry is one row in webhook_deliveries — one webhook
@@ -2276,8 +2097,7 @@ type WebhookDeliveryFilter struct {
 	Limit      int    // default 100, cap 1000
 }
 
-// RecentWebhookDeliveries is the legacy shortcut over SearchWebhookDeliveries
-// kept for v0.49-era callers.
+// RecentWebhookDeliveries returns recent webhook_deliveries rows, optionally filtered to failures.
 func (d *DB) RecentWebhookDeliveries(ctx context.Context, limit int, onlyFailed bool) ([]WebhookDeliveryEntry, error) {
 	return d.SearchWebhookDeliveries(ctx, WebhookDeliveryFilter{
 		Limit:      limit,
@@ -2330,28 +2150,68 @@ func (d *DB) SearchWebhookDeliveries(ctx context.Context, f WebhookDeliveryFilte
 			return nil, err
 		}
 		e.Success = success == 1
-		for _, layout := range []string{
-			time.RFC3339Nano, time.RFC3339,
-			"2006-01-02 15:04:05.999999999-07:00",
-			"2006-01-02 15:04:05-07:00",
-			"2006-01-02 15:04:05",
-		} {
-			if t, perr := time.Parse(layout, sentStr); perr == nil {
-				e.SentAt = t
-				break
-			}
-		}
+		e.SentAt = parseSQLiteTime(sentStr)
 		out = append(out, e)
 	}
 	return out, rows.Err()
 }
 
-// PurgeWebhookDeliveries trims to the most recent `keep` rows.
+// PurgeWebhookDeliveries trims webhook_deliveries to the most recent keep rows (default 10000).
 func (d *DB) PurgeWebhookDeliveries(ctx context.Context, keep int) error {
+	return d.purgeKeepLatestByID(ctx, "webhook_deliveries", keep)
+}
+
+// ---------- internal SQL helpers ----------
+
+var sqliteTimeLayouts = [...]string{
+	time.RFC3339Nano,
+	time.RFC3339,
+	"2006-01-02 15:04:05.999999999-07:00",
+	"2006-01-02 15:04:05-07:00",
+	"2006-01-02 15:04:05",
+}
+
+func parseSQLiteTime(s string) time.Time {
+	for _, layout := range sqliteTimeLayouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+func (d *DB) queryStrings(ctx context.Context, q string, args ...any) ([]string, error) {
+	rows, err := d.conn.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) purgeKeepLatestByID(ctx context.Context, table string, keep int) error {
 	if keep <= 0 {
 		keep = 10000
 	}
-	_, err := d.conn.ExecContext(ctx,
-		`DELETE FROM webhook_deliveries WHERE id NOT IN (SELECT id FROM webhook_deliveries ORDER BY id DESC LIMIT ?)`, keep)
+	var q string
+	switch table {
+	case "audit_log":
+		q = `DELETE FROM audit_log WHERE id <= (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1 OFFSET ?)`
+	case "sms_log":
+		q = `DELETE FROM sms_log WHERE id <= (SELECT id FROM sms_log ORDER BY id DESC LIMIT 1 OFFSET ?)`
+	case "webhook_deliveries":
+		q = `DELETE FROM webhook_deliveries WHERE id <= (SELECT id FROM webhook_deliveries ORDER BY id DESC LIMIT 1 OFFSET ?)`
+	default:
+		return fmt.Errorf("unsupported purge table %q", table)
+	}
+	_, err := d.conn.ExecContext(ctx, q, keep)
 	return err
 }

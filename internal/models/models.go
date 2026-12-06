@@ -1,7 +1,6 @@
 package models
 
 import (
-	"regexp"
 	"strings"
 	"time"
 )
@@ -24,7 +23,7 @@ type MAC struct {
 	ExpiresAt    time.Time `json:"expires_at"`
 	UserID       *int64    `json:"user_id,omitempty"`
 	ScheduleJSON string    `json:"schedule_json,omitempty"`
-	Notes        string    `json:"notes,omitempty"` // v0.82 free-text support context
+	Notes        string    `json:"notes,omitempty"` // free-text support notes
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
 }
@@ -37,7 +36,6 @@ const (
 	OrderPending  OrderStatus = "pending"
 	OrderPaid     OrderStatus = "paid"
 	OrderFailed   OrderStatus = "failed"
-	OrderExpired  OrderStatus = "expired"
 	OrderRefunded OrderStatus = "refunded"
 )
 
@@ -64,15 +62,11 @@ type User struct {
 	Phone        string `json:"phone"`
 	PasswordHash string `json:"-"`
 	Suspended    bool   `json:"suspended"`
-	// TOTPSecret is the confirmed base32 TOTP secret. Empty = 2FA off.
+	// TOTPSecret holds the confirmed base32 TOTP secret ("" when 2FA is disabled).
 	TOTPSecret string `json:"-"`
-	// TOTPPending is a freshly-generated secret waiting for the user to type
-	// their first valid code. Cleared on confirm or replaced if the user
-	// re-clicks "enable" before confirming.
+	// TOTPPending holds an unconfirmed secret awaiting the first valid TOTP code.
 	TOTPPending string `json:"-"`
-	// NotifyExpiry controls whether this user receives the 套餐到期提醒
-	// SMS from the background loop. Defaults to true. The user toggles it
-	// in /user/me account preferences.
+	// NotifyExpiry enables background SMS expiry reminders for this user.
 	NotifyExpiry bool      `json:"notify_expiry"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
@@ -80,14 +74,12 @@ type User struct {
 
 // --- TrustedDevice ---
 
-// TrustedDevice is one browser the user has marked "trust this device"
-// after a successful 2FA verify. The presence of a matching, unexpired
-// cookie on /user/login lets us skip the 2FA challenge — same trust model
-// as "remember me" on GitHub / Google.
+// TrustedDevice represents a browser granted a 30-day 2FA challenge exemption
+// after successful verification.
 type TrustedDevice struct {
 	ID        int64     `json:"id"`
 	UserID    int64     `json:"user_id"`
-	Token     string    `json:"-"` // raw cookie value; never JSON'd
+	Token     string    `json:"-"`
 	Label     string    `json:"label"`
 	ExpiresAt time.Time `json:"expires_at"`
 	LastSeen  time.Time `json:"last_seen"`
@@ -96,8 +88,7 @@ type TrustedDevice struct {
 
 // --- TOTP Backup Codes ---
 
-// BackupCode is one emergency single-use 2FA code. Stored bcrypt-hashed;
-// `UsedAt` non-nil means it's been consumed and won't verify again.
+// BackupCode is a single-use bcrypt-hashed recovery code; non-nil UsedAt marks it consumed.
 type BackupCode struct {
 	ID        int64      `json:"id"`
 	UserID    int64      `json:"user_id"`
@@ -108,12 +99,11 @@ type BackupCode struct {
 
 // --- PasswordReset ---
 
-// PasswordReset is one outstanding SMS-issued reset code. Only one row per
-// user is kept (issuing a new code deletes any prior).
+// PasswordReset holds an active SMS verification code for password recovery (at most one per user).
 type PasswordReset struct {
 	ID        int64     `json:"id"`
 	UserID    int64     `json:"user_id"`
-	CodeHash  string    `json:"-"` // bcrypt of the 6-digit code
+	CodeHash  string    `json:"-"` // bcrypt hash of 6-digit code
 	Attempts  int       `json:"attempts"`
 	ExpiresAt time.Time `json:"expires_at"`
 	CreatedAt time.Time `json:"created_at"`
@@ -133,7 +123,7 @@ type Sighting struct {
 
 type Voucher struct {
 	ID             int64      `json:"id"`
-	Code           string     `json:"code"` // canonical, dash-less
+	Code           string     `json:"code"` // canonical dash-less code
 	Days           int        `json:"days"`
 	Label          string     `json:"label"`
 	Batch          string     `json:"batch"`
@@ -171,48 +161,80 @@ type Plan struct {
 
 // --- Validation ---
 
-var (
-	macRe   = regexp.MustCompile(`^[0-9A-Fa-f]{2}([:-]?[0-9A-Fa-f]{2}){5}$`)
-	phoneRe = regexp.MustCompile(`^1[3-9]\d{9}$`)
-)
+func hexUpper(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b, true
+	case b >= 'A' && b <= 'F':
+		return b, true
+	case b >= 'a' && b <= 'f':
+		return b - ('a' - 'A'), true
+	default:
+		return 0, false
+	}
+}
 
-// NormalizeMAC validates and converts to canonical AA:BB:CC:DD:EE:FF form.
+// NormalizeMAC validates s (`^[0-9A-Fa-f]{2}([:-]?[0-9A-Fa-f]{2}){5}$`) and
+// formats it as canonical uppercase AA:BB:CC:DD:EE:FF.
 func NormalizeMAC(s string) (string, bool) {
 	s = strings.TrimSpace(s)
-	if !macRe.MatchString(s) {
+	if len(s) < 12 || len(s) > 17 {
 		return "", false
 	}
-	hex := strings.ToUpper(strings.NewReplacer(":", "", "-", "").Replace(s))
-	if len(hex) != 12 {
+	var out [17]byte
+	pos := 0
+	for pair := 0; pair < 6; pair++ {
+		if pair > 0 {
+			if pos < len(s) && (s[pos] == ':' || s[pos] == '-') {
+				pos++
+			}
+			out[pair*3-1] = ':'
+		}
+		if pos+2 > len(s) {
+			return "", false
+		}
+		hi, ok1 := hexUpper(s[pos])
+		lo, ok2 := hexUpper(s[pos+1])
+		if !ok1 || !ok2 {
+			return "", false
+		}
+		out[pair*3] = hi
+		out[pair*3+1] = lo
+		pos += 2
+	}
+	if pos != len(s) {
 		return "", false
 	}
-	parts := make([]string, 6)
-	for i := 0; i < 6; i++ {
-		parts[i] = hex[i*2 : i*2+2]
+	if len(s) == 17 && s == string(out[:]) {
+		return s, true
 	}
-	return strings.Join(parts, ":"), true
+	return string(out[:]), true
 }
 
-// ValidPhone matches Chinese mobile numbers (11 digits starting with 1[3-9]).
+// ValidPhone matches Mainland China mobile numbers (11 digits starting with 1[3-9]).
 func ValidPhone(s string) bool {
-	return phoneRe.MatchString(strings.TrimSpace(s))
+	s = strings.TrimSpace(s)
+	if len(s) != 11 || s[0] != '1' || s[1] < '3' || s[1] > '9' {
+		return false
+	}
+	for i := 2; i < 11; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
-// ValidPassword rejects passwords < 6 chars or > 72 (bcrypt limit).
-// Liberal otherwise; for stricter checks use ValidPasswordStrong.
+// ValidPassword checks password byte length (6..72, matching bcrypt's 72-byte limit).
 func ValidPassword(p string) bool {
 	return len(p) >= 6 && len(p) <= 72
 }
 
-// ValidPasswordStrong is the opt-in strict checker (config.security.
-// password_strength = "strict"):
-//   - Length 6..72 same as ValidPassword.
-//   - Long passphrases (10+ chars) pass without further checks.
-//   - Short passwords (6-9 chars) MUST contain at least 1 letter AND 1
-//     digit AND must not be in the commons dictionary below.
-//
-// The intent is to block "123456" / "111111" / "qwerty" style passwords
-// without forcing arbitrary symbol requirements on long passphrases.
+// ValidPasswordStrong enforces strict password rules when security.password_strength="strict":
+//   - Length 6..72 bytes.
+//   - Passphrases of 10+ bytes pass directly.
+//   - Passwords of 6..9 bytes require at least one ASCII letter and one digit,
+//     and must not match commonWeakPasswords.
 func ValidPasswordStrong(p string) bool {
 	if !ValidPassword(p) {
 		return false
@@ -236,8 +258,7 @@ func ValidPasswordStrong(p string) bool {
 	return hasLetter && hasDigit
 }
 
-// commonWeakPasswords is a small dictionary of the most-frequently-used
-// awful passwords. Used only by ValidPasswordStrong.
+// commonWeakPasswords lists common weak passwords rejected by ValidPasswordStrong.
 var commonWeakPasswords = map[string]bool{
 	"123456":    true,
 	"password":  true,

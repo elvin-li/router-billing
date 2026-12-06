@@ -11,26 +11,15 @@ import (
 	"router-billing/internal/models"
 )
 
-// adminDigestLoop fires once per day at the configured UTC hour (1..24)
-// and SMSes the configured AdminLoginAlertPhone with a summary of:
-//
-//   - yesterday's revenue + paid-order count
-//   - today's failed-order count
-//   - count of MACs expiring within the next 3 days
-//
-// Disabled when AdminDigestHour is 0/invalid OR the SMS provider isn't
-// configured OR AdminLoginAlertPhone is empty.
-//
-// Uses the same fire-and-forget Send pattern as the expiry-reminder loop.
-// Audits every send (success + failure) so reviewers can confirm the
-// schedule is firing.
+// adminDigestLoop sends a daily operational summary SMS at the configured UTC hour (1..24)
+// to AdminLoginAlertPhone when SMS and alert phone are both configured.
 func (a *App) adminDigestLoop(ctx context.Context) {
 	hour := a.Cfg.SMS.AdminDigestHour
 	if hour <= 0 || hour > 24 {
 		log.Printf("admin digest: disabled (admin_digest_hour=%d)", hour)
 		return
 	}
-	if a.SMS == nil || !a.SMS.Available() {
+	if !a.smsAvailable() {
 		log.Printf("admin digest: SMS provider not configured, loop skipped")
 		return
 	}
@@ -43,27 +32,28 @@ func (a *App) adminDigestLoop(ctx context.Context) {
 		return
 	}
 
-	target := time.Date(time.Now().UTC().Year(), time.Now().UTC().Month(), time.Now().UTC().Day(), hour-1, 0, 0, 0, time.UTC)
-	if target.Before(time.Now().UTC()) {
+	now := time.Now().UTC()
+	target := time.Date(now.Year(), now.Month(), now.Day(), hour-1, 0, 0, 0, time.UTC)
+	if target.Before(now) {
 		target = target.Add(24 * time.Hour)
 	}
+	timer := time.NewTimer(time.Until(target))
+	defer timer.Stop()
+
 	for {
-		wait := time.Until(target)
-		log.Printf("admin digest: next send in %s (at %s UTC)", wait, target.Format(time.RFC3339))
+		log.Printf("admin digest: next send at %s UTC", target.Format(time.RFC3339))
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(wait):
+		case <-timer.C:
 		}
-		// Discard return — the function already logs + audits any error.
-		// The loop must continue to the next day regardless.
 		_, _ = a.sendAdminDigest(ctx)
 		target = target.Add(24 * time.Hour)
+		timer.Reset(time.Until(target))
 	}
 }
 
-// sendAdminDigest does one pass — gather counts, format SMS, send. Returns
-// the stats so tests can assert without poking the provider.
+// sendAdminDigest collects daily operational stats, sends the digest SMS, and records an audit row.
 func (a *App) sendAdminDigest(ctx context.Context) (db.AdminDigestStats, error) {
 	stats, err := a.DB.AdminDigestStats(ctx)
 	if err != nil {
@@ -85,13 +75,9 @@ func (a *App) sendAdminDigest(ctx context.Context) (db.AdminDigestStats, error) 
 	return stats, nil
 }
 
-// formatAdminDigestBody is a pure helper so tests can assert without
-// running the loop.
 func formatAdminDigestBody(s db.AdminDigestStats) string {
-	yuan := s.YesterdayRevenueCents / 100
-	cents := s.YesterdayRevenueCents % 100
 	body := "【router-billing 日报】昨日营收 ¥" +
-		strconv.Itoa(yuan) + "." + leftPad2(cents) +
+		formatYuan(s.YesterdayRevenueCents) +
 		"（" + strconv.Itoa(s.YesterdayPaidOrders) + " 单）"
 	if s.ExpiringWithin3Days > 0 {
 		body += " · 未来 3 天 " + strconv.Itoa(s.ExpiringWithin3Days) + " 个 MAC 到期"
@@ -102,17 +88,13 @@ func formatAdminDigestBody(s db.AdminDigestStats) string {
 	return body
 }
 
-// POST /admin/sms-log/digest
-//
-// Manual trigger for the daily-digest SMS. Same code path as the scheduled
-// loop, so manual sends use the same body shape + audit entry. Useful for
-// admins to verify the digest works before relying on the daily cron.
+// handleAdminDigestTrigger sends the daily digest SMS immediately (POST /admin/sms-log/digest).
 func (a *App) handleAdminDigestTrigger(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/sms-log", http.StatusSeeOther)
 		return
 	}
-	if a.SMS == nil || !a.SMS.Available() {
+	if !a.smsAvailable() {
 		http.Redirect(w, r, "/admin/sms-log?err=sms_disabled", http.StatusSeeOther)
 		return
 	}
@@ -125,11 +107,4 @@ func (a *App) handleAdminDigestTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/admin/sms-log?ok=digest_sent", http.StatusSeeOther)
-}
-
-func leftPad2(n int) string {
-	if n < 10 {
-		return "0" + strconv.Itoa(n)
-	}
-	return strconv.Itoa(n)
 }

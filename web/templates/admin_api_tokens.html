@@ -18,7 +18,7 @@
     </div>
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">{{len .Tokens}} 个 token</h2>
+      <h2>{{len .Tokens}} 个 token</h2>
       <p class="desc">
         通过 config 文件的 <code>api_tokens</code> 节配置。新增 / 撤销请编辑 <code>config.yaml</code> 后重启。
         <br>下方仅显示前 4 位前缀以供识别 — 完整 token 不在 UI 中暴露，泄露后只能旋转。
@@ -56,7 +56,7 @@
     </section>
 
     <section class="admin-card">
-      <h2 style="margin-top:0;">配置示例</h2>
+      <h2>配置示例</h2>
       <pre style="background:#0f172a;color:#f1f5f9;padding:14px;border-radius:8px;overflow:auto;font-size:13px;">api_tokens:
   - token: "rb_generated_token_here"
     label: "grafana-dashboard"
@@ -65,7 +65,7 @@
 
   - token: "rb_another_token"
     label: "ci-deploy"</pre>
-      <p class="hint" style="font-size:12px; color:var(--text-soft);">
+      <p class="hint" style="font-size:12px;">
         生成新 token：<code>router-billing --gen-api-token</code>（32 字节随机 hex）。
         <br>调用接口：<code>curl -H "Authorization: Bearer rb_..." /api/admin/health</code>
       </p>

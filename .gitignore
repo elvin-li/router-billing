@@ -19,8 +19,18 @@ config.yaml
 .idea/
 .vscode/
 .claude/
+.kiro/
+.worktrees/
 .DS_Store
+._*
 *.swp
 
 # Go
 vendor/
+
+# Firmware build caches, outputs, and private router MTD backups
+r3g-firmware/.cache/
+r3g-firmware/out/
+r3g-firmware/backups/
+wr710n-firmware/.cache/
+wr710n-firmware/out/

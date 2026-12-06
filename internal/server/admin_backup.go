@@ -8,43 +8,24 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"router-billing/internal/db"
 )
 
-// openProbeDB opens the path as a read-only SQLite database for schema probing.
-// Distinct from the App's *db.DB so the probe doesn't race with the live pool.
-//
-// We use `?mode=ro&immutable=1` so SQLite doesn't try to create a WAL/SHM next
-// to the file (which can fail in tmpdirs and trigger VNODE errors on macOS).
+// openProbeDB opens path as an immutable read-only SQLite database for schema validation.
 func openProbeDB(path string) (*sql.DB, error) {
-	dsn := fmt.Sprintf("file:%s?mode=ro&immutable=1", path)
-	return sql.Open("sqlite", dsn)
+	return sql.Open(db.SQLiteDriverName, "file:"+path+"?mode=ro&immutable=1")
 }
 
-// GET /admin/backup — checkpoints the WAL and streams the SQLite file.
-//
-// SQLite in WAL mode keeps recent writes in a sidecar -wal file. Issuing
-// `PRAGMA wal_checkpoint(TRUNCATE)` flushes everything back into the main file
-// so the byte copy is self-consistent.
+// handleAdminBackup checkpoints the WAL and streams the SQLite database file (GET /admin/backup).
 func (a *App) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
 	a.streamBackup(w, r, "admin", clientIP(r))
 }
 
-// GET /api/admin/backup  Bearer <any-token>
-//
-// Programmatic equivalent of /admin/backup. Streams the SQLite file
-// after a WAL checkpoint. Useful for off-router backup automation:
-// nightly `curl -O -H "Authorization: Bearer $RB_TOKEN" .../api/admin/backup`.
-//
-// Read-only token IS acceptable here — the DB file contains the operator's
-// own data plus user records. Anyone with a read token can already exfil
-// user lists via /api/admin/users, so the backup endpoint isn't a wider
-// surface. Write-only restore still goes through /admin/backup/restore.
-//
-// Audit row: `backup` with size + via=api.
+// handleAPIBackup checkpoints the WAL and streams the SQLite database file (GET /api/admin/backup).
 func (a *App) handleAPIBackup(w http.ResponseWriter, r *http.Request, actor string) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
@@ -53,8 +34,6 @@ func (a *App) handleAPIBackup(w http.ResponseWriter, r *http.Request, actor stri
 	a.streamBackup(w, r, actor, clientIP(r))
 }
 
-// streamBackup is the shared body — checkpoint + stream + audit row.
-// `actor` distinguishes UI ("admin") from API (Bearer label) in audit.
 func (a *App) streamBackup(w http.ResponseWriter, r *http.Request, actor, ip string) {
 	if _, err := a.DB.Exec(r.Context(), "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
 		log.Printf("backup: checkpoint failed: %v", err)
@@ -68,9 +47,11 @@ func (a *App) streamBackup(w http.ResponseWriter, r *http.Request, actor, ip str
 	st, _ := f.Stat()
 	stamp := time.Now().Format("20060102-150405")
 	w.Header().Set("Content-Type", "application/x-sqlite3")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="billing-%s.db"`, stamp))
+	w.Header().Set("Content-Disposition", `attachment; filename="billing-`+stamp+`.db"`)
+	size := int64(0)
 	if st != nil {
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", st.Size()))
+		size = st.Size()
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	}
 	if _, err := io.Copy(w, f); err != nil {
 		log.Printf("backup: copy: %v", err)
@@ -79,37 +60,27 @@ func (a *App) streamBackup(w http.ResponseWriter, r *http.Request, actor, ip str
 	if strings.HasPrefix(actor, "api:") {
 		via = "api"
 	}
-	size := int64(0)
-	if st != nil {
-		size = st.Size()
-	}
 	a.DB.Audit(r.Context(), actor, "backup", "",
 		fmt.Sprintf("size=%d via=%s ip=%s", size, via, ip))
 }
 
-// POST /admin/backup/restore — accept an uploaded *.db, validate, stage it as
-// `<dbpath>.pending-restore`, and tell the admin to restart. main.go's
-// MaybeApplyPendingRestore() picks it up at next boot and atomically swaps.
-//
-// Two-phase design avoids closing the live DB out from under in-flight
-// requests. If the admin reconsiders, they can `rm <dbpath>.pending-restore`
-// before restarting.
-//
-// SAFETY:
-//   - Reject anything that's not SQLite-3 (magic header + open via sqlite3).
-//   - Reject if `macs` table is missing (probably wrong DB).
-//   - Live DB stays untouched until restart.
+// handleAdminBackupRestore validates an uploaded SQLite database and stages it as
+// <dbPath>.pending-restore so MaybeApplyPendingRestore swaps it in on next service start.
 func (a *App) handleAdminBackupRestore(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/admin/health", http.StatusSeeOther)
 		return
 	}
-	// Cap upload at 256 MB; SQLite billing DB should be a few MB at most.
 	r.Body = http.MaxBytesReader(w, r.Body, 256<<20)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		http.Error(w, "upload too large or malformed", http.StatusBadRequest)
 		return
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 	file, hdr, err := r.FormFile("backup")
 	if err != nil {
 		http.Error(w, "missing field: backup", http.StatusBadRequest)
@@ -117,7 +88,6 @@ func (a *App) handleAdminBackupRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	// Stream to a temp file beside the real DB (same volume → atomic rename).
 	dir := filepath.Dir(a.Cfg.DBPath)
 	tmp, err := os.CreateTemp(dir, ".restore-*.db.upload")
 	if err != nil {
@@ -125,28 +95,43 @@ func (a *App) handleAdminBackupRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tmpPath := tmp.Name()
-	cleanup := func() { tmp.Close(); os.Remove(tmpPath) }
+	closed := false
+	cleanup := func() {
+		if !closed {
+			_ = tmp.Close()
+			closed = true
+		}
+		_ = os.Remove(tmpPath)
+	}
 
 	if _, err := io.Copy(tmp, file); err != nil {
 		cleanup()
 		http.Error(w, "write: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	_ = file.Close()
+	if r.MultipartForm != nil {
+		_ = r.MultipartForm.RemoveAll()
+	}
 	if err := tmp.Sync(); err != nil {
 		cleanup()
 		http.Error(w, "fsync: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	tmp.Close()
+	if err := tmp.Close(); err != nil {
+		closed = true
+		cleanup()
+		http.Error(w, "close: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	closed = true
 
-	// Validate: SQLite magic header + has macs table.
 	if err := validateSQLiteFile(tmpPath); err != nil {
-		os.Remove(tmpPath)
+		_ = os.Remove(tmpPath)
 		http.Error(w, "validation: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	// Stage as `.pending-restore` (same volume → atomic). main picks it up on next boot.
 	pending := a.Cfg.DBPath + ".pending-restore"
 	if err := os.Rename(tmpPath, pending); err != nil {
 		cleanup()
@@ -156,7 +141,7 @@ func (a *App) handleAdminBackupRestore(w http.ResponseWriter, r *http.Request) {
 	log.Printf("restore: staged %s (%d B) as %s — admin must restart to apply",
 		hdr.Filename, hdr.Size, pending)
 	a.DB.Audit(r.Context(), "admin", "restore_staged", hdr.Filename,
-		fmt.Sprintf("size=%d", hdr.Size))
+		"size="+strconv.FormatInt(hdr.Size, 10))
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset=utf-8>
@@ -175,10 +160,8 @@ func (a *App) handleAdminBackupRestore(w http.ResponseWriter, r *http.Request) {
 </body></html>`, pending, hdr.Size, a.Cfg.DBPath, pending)
 }
 
-// MaybeApplyPendingRestore runs once at startup. If <dbPath>.pending-restore
-// exists, it's swapped into place atomically and the old DB is renamed to
-// `<dbPath>.before-restore-<stamp>`. Errors return early without touching
-// the live DB. Safe to call before db.Open().
+// MaybeApplyPendingRestore atomically replaces dbPath with <dbPath>.pending-restore on startup
+// and archives the existing DB as <dbPath>.before-restore-<timestamp>.
 func MaybeApplyPendingRestore(dbPath string) error {
 	pending := dbPath + ".pending-restore"
 	st, err := os.Stat(pending)
@@ -189,59 +172,51 @@ func MaybeApplyPendingRestore(dbPath string) error {
 		return err
 	}
 	if st.Size() < 16 {
-		os.Remove(pending)
+		_ = os.Remove(pending)
 		return fmt.Errorf("pending-restore too small (%d B); removed", st.Size())
 	}
 	if err := validateSQLiteFile(pending); err != nil {
-		os.Remove(pending)
+		_ = os.Remove(pending)
 		return fmt.Errorf("pending-restore failed validation: %w; removed", err)
 	}
 	stamp := time.Now().Format("20060102-150405")
 	rollback := dbPath + ".before-restore-" + stamp
-	// Move current DB out of the way (if it exists).
 	if _, err := os.Stat(dbPath); err == nil {
 		if err := os.Rename(dbPath, rollback); err != nil {
 			return fmt.Errorf("rollback rename: %w", err)
 		}
-		// Stale WAL/SHM from old DB shouldn't be re-applied to new file.
 		_ = os.Rename(dbPath+"-wal", rollback+"-wal")
 		_ = os.Rename(dbPath+"-shm", rollback+"-shm")
 	}
 	if err := os.Rename(pending, dbPath); err != nil {
-		// Try to restore the original; absent that, leave operator a clear
-		// trail in both filenames.
 		_ = os.Rename(rollback, dbPath)
 		return fmt.Errorf("apply rename: %w", err)
 	}
-	log.Printf("restore: applied %s; old kept at %s", dbPath, rollback)
+	log.Printf("restore: applied %s; archived replaced db at %s", dbPath, rollback)
 	return nil
 }
 
-// validateSQLiteFile checks the SQLite magic header + that the `macs` table
-// exists (so we don't restore something totally unrelated by accident).
+// validateSQLiteFile verifies the SQLite 3 header magic and the presence of the `macs` table.
 func validateSQLiteFile(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	hdr := make([]byte, 16)
-	if _, err := io.ReadFull(f, hdr); err != nil {
+	var hdr [16]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
 		return fmt.Errorf("read header: %w", err)
 	}
-	// SQLite 3 magic: "SQLite format 3\x00"
-	if string(hdr) != "SQLite format 3\x00" {
+	if string(hdr[:]) != "SQLite format 3\x00" {
 		return fmt.Errorf("not a SQLite 3 database (bad magic)")
 	}
-	// Open with sqlite driver and probe for our schema.
 	probe, err := openProbeDB(path)
 	if err != nil {
 		return fmt.Errorf("open probe: %w", err)
 	}
 	defer probe.Close()
 	var n int
-	row := probe.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='macs'`)
-	if err := row.Scan(&n); err != nil {
+	if err := probe.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='macs'`).Scan(&n); err != nil {
 		return fmt.Errorf("schema probe: %w", err)
 	}
 	if n == 0 {

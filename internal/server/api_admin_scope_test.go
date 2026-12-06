@@ -94,8 +94,7 @@ func TestReadOnlyAPITokenCanListAndHealth(t *testing.T) {
 }
 
 func TestWritableAPITokenStillGrantsAndRevokes(t *testing.T) {
-	// Regression guard: adding the ReadOnly bit must not break legacy
-	// full-access tokens (where readonly defaults to false).
+	// Full-access tokens (ReadOnly=false by default) can execute mutating endpoints.
 	app := setupTestApp(t)
 	app.Cfg.APITokens = []config.APIToken{
 		{Token: "rb_full", Label: "ci"}, // ReadOnly defaults to false

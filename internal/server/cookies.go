@@ -5,19 +5,30 @@ import (
 	"strings"
 )
 
-// isHTTPS returns true if the request reached the server over TLS, or via a
-// reverse proxy that forwarded X-Forwarded-Proto: https.
-//
-// We never bind TLS in-process (cgo-free static binary on a tiny ARM router
-// means we'd rather leave that to a reverse proxy). When the admin DOES put
-// nginx/Caddy in front, we want all cookies marked Secure so they're never
-// sent on the http:// fallback.
+// isHTTPS reports whether the request arrived over TLS directly or via an HTTPS reverse proxy.
 func isHTTPS(r *http.Request) bool {
-	if r.TLS != nil {
-		return true
-	}
-	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-		return true
-	}
-	return false
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func setCookie(w http.ResponseWriter, r *http.Request, name, value, path string, maxAge int, httpOnly bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     path,
+		HttpOnly: httpOnly,
+		Secure:   isHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   maxAge,
+	})
+}
+
+func clearCookie(w http.ResponseWriter, r *http.Request, name, path string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     path,
+		HttpOnly: true,
+		Secure:   isHTTPS(r),
+		MaxAge:   -1,
+	})
 }
