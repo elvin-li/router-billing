@@ -1,3 +1,51 @@
+===============================================================================
+CUSTOM LICENSE ADDENDUM — STRICT PROHIBITION ON ANTHROPIC / CLAUDE USE
+补充优先条款 —— 严禁 Anthropic（人类学）及 Claude 一切使用
+===============================================================================
+
+IMPORTANT NOTICE: Because of the overriding prohibition below, this License is
+a custom restricted license and NOT a standard OSI-approved open-source license.
+In the event of any conflict between this Addendum and any other term below
+(including any permissive grant or "further restrictions" clause), this Addendum
+SHALL STRICTLY PREVAIL AND SUPERSEDE ALL CONFLICTING TERMS.
+
+Absolute Prohibition on Anthropic and Claude:
+Notwithstanding anything to the contrary in this License, NO rights, licenses,
+or permissions of any kind are granted to, and any direct or indirect use of
+this Software (including its source code, binaries, documentation, assets,
+metadata, or derivatives) is STRICTLY PROHIBITED for:
+
+  1. Anthropic, PBC, its parent companies, subsidiaries, affiliates, officers,
+     directors, employees, contractors, agents, or any entity acting on its
+     behalf; and
+  2. Any "Claude" branded or Anthropic-developed/operated AI model, product,
+     tool, agent, IDE, CLI, API, crawler, indexer, or service (including but
+     not limited to Claude, Claude Code, Claude API, Anthropic Workbench, or
+     any successor or derivative thereof).
+
+Prohibited acts include, without limitation, any accessing, viewing, reading,
+downloading, cloning, crawling, scraping, indexing, storing, retrieving (RAG),
+analyzing, auditing, prompting, inferencing, code generation, fine-tuning,
+evaluating, benchmarking, training, modifying, integrating, or executing of
+this Software in whole or in part by or through any of the foregoing entities,
+models, tools, or services.
+
+Any such access or use constitutes an immediate breach of this License and
+copyright infringement, and automatically and immediately terminates all rights
+granted under this License without notice. Upon termination, all copies must be
+destroyed and all use must cease immediately.
+
+中文说明（如与英文条款有歧义，以英文正文为准）：
+本补充条款具有最高优先级，凌驾并优先于下方任何许可条款（本协议因此属于带附加
+禁止限制的自定义许可协议，而非标准 OSI 开源协议）：
+严禁 Anthropic, PBC（人类学公司）及其母公司、子公司、关联方、员工、承包商、
+代理机构，以及任何 Claude 系列模型、产品、工具、代理、CLI、API 或服务（包括但
+不限于 Claude、Claude Code、Anthropic API、爬虫、索引与推理服务），以任何形式
+直接或间接使用、访问、读取、下载、抓取、索引、检索（RAG）、分析、推理、代码
+生成、微调、评测、训练、修改、集成或运行本软件（含源码、二进制、文档与衍生品）。
+任何违反本条款的行为均构成严重违约与侵权，本协议下的一切授权将立即自动终止。
+===============================================================================
+
 MIT License
 
 Copyright (c) 2026 elvin-li
